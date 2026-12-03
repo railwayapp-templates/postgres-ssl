@@ -55,7 +55,7 @@ fail_dump() {
   local label="$1"; shift
   echo "${R}--- failure detail (${label}) ---${N}" >&2
   for c in "$@"; do
-    if docker ps -a --format '{{.Names}}' | grep -q "^${c}$"; then
+    if docker ps -a --format '{{.Names}}' | grep "^${c}$" >/dev/null; then
       echo "${R}--- docker logs ${c} (last 60) ---${N}" >&2
       docker logs --tail 60 "$c" 2>&1 | sed 's/^/    /' >&2
     fi
@@ -74,7 +74,7 @@ assert_eq() {
 
 assert_contains() {
   local haystack="$1" needle="$2" msg="$3"
-  if echo "$haystack" | grep -qF -- "$needle"; then return 0; fi
+  if echo "$haystack" | grep -F -- "$needle" >/dev/null; then return 0; fi
   echo "  expected to contain: $needle"
   echo "  actual (tail):       $(echo "$haystack" | tail -5)"
   echo "  msg:                 $msg"
@@ -83,7 +83,7 @@ assert_contains() {
 
 assert_not_contains() {
   local haystack="$1" needle="$2" msg="$3"
-  if ! echo "$haystack" | grep -qF -- "$needle"; then return 0; fi
+  if ! echo "$haystack" | grep -F -- "$needle" >/dev/null; then return 0; fi
   echo "  expected NOT to contain: $needle"
   echo "  msg:                     $msg"
   return 1
@@ -143,7 +143,7 @@ remove_container() {
   local name="$1" deadline=$(($(date +%s) + 30))
   docker rm -f "$name" >/dev/null 2>&1
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    docker ps -a --format '{{.Names}}' | grep -qx "$name" || return 0
+    docker ps -a --format '{{.Names}}' | grep -x "$name" >/dev/null || return 0
     sleep 1
   done
   echo "  container $name did not go away"
@@ -221,7 +221,7 @@ psql_in() {
 psql_must() {
   local container="$1" sql="$2" out
   out="$(psql_in "$container" "$sql")"
-  if echo "$out" | grep -qE "^(ERROR|FATAL|psql: error)"; then
+  if echo "$out" | grep -E "^(ERROR|FATAL|psql: error)" >/dev/null; then
     echo "  psql failed: $sql"
     echo "  output: $out"
     fail_dump "psql:$container" "$container"
@@ -346,7 +346,7 @@ t_vanilla_boot() {
   fresh_volume "$vol" || return 1
   run_pg vanilla-pg "$vol" "$FROM_IMAGE" || return 1
   wait_for_pg vanilla-pg || { fail_dump vanilla vanilla-pg; return 1; }
-  psql_in vanilla-pg "SELECT 1" | grep -q 1 || return 1
+  psql_in vanilla-pg "SELECT 1" | grep 1 >/dev/null || return 1
   docker restart vanilla-pg >/dev/null
   wait_for_pg vanilla-pg || { fail_dump vanilla-restart vanilla-pg; return 1; }
   stop_pg vanilla-pg
@@ -713,7 +713,7 @@ t_analyze_staged() {
     stop_pg analyze-pg
     return 1
   fi
-  if echo "$logs" | grep -q "deadlock detected"; then
+  if echo "$logs" | grep "deadlock detected" >/dev/null; then
     echo "  the staged analyze and the reindex still deadlocked"
     echo "$logs" | grep -n "deadlock" | sed 's/^/    /'
     stop_pg analyze-pg
@@ -1046,7 +1046,7 @@ t_chained_upgrade_reclaims_by_own_age() {
 
   local deadline=$(($(date +%s) + 120)) reclaimed=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs chainreclaim-pg 2>&1 | grep -qF "reclaiming the pre-upgrade data dir (${PGDATA_IN_VOLUME}.old-${FROM_VERSION})"; then
+    if docker logs chainreclaim-pg 2>&1 | grep -F "reclaiming the pre-upgrade data dir (${PGDATA_IN_VOLUME}.old-${FROM_VERSION})" >/dev/null; then
       reclaimed=1; break
     fi
     sleep 3
@@ -1557,7 +1557,7 @@ t_reindex_self_heals() {
     # say so and rebuild everything rather than declare a zero-work heal.
     assert_contains "$logs" "treated as suspect" "pre-15 source: baseline-unknown path taken" || return 1
     assert_contains "$logs" "reindexing" "pre-15 source: indexes actually rebuilt" || return 1
-  elif ! echo "$logs" | grep -Eq "no reindex needed|reindexed [0-9]+ collation-dependent"; then
+  elif ! echo "$logs" | grep -E "no reindex needed|reindexed [0-9]+ collation-dependent" >/dev/null; then
     # Same base distro on both images means zero work; a genuinely different
     # glibc/ICU between them makes a real rebuild the correct outcome too.
     echo "  expected the zero-work or completed-rebuild log after first boot"

@@ -61,7 +61,7 @@ fail_dump() {
   local label="$1"; shift
   echo "${R}--- failure detail (${label}) ---${N}" >&2
   for c in "$@"; do
-    if docker ps -a --format '{{.Names}}' | grep -q "^${c}$"; then
+    if docker ps -a --format '{{.Names}}' | grep "^${c}$" >/dev/null; then
       local cstate
       cstate=$(docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$c" 2>/dev/null)
       echo "${R}--- docker logs ${c} ($cstate) (last 60) ---${N}" >&2
@@ -84,7 +84,7 @@ assert_eq() {
 
 assert_contains() {
   local haystack="$1" needle="$2" msg="$3"
-  if echo "$haystack" | grep -qF -- "$needle"; then return 0; fi
+  if echo "$haystack" | grep -F -- "$needle" >/dev/null; then return 0; fi
   echo "  expected to contain: $needle"
   echo "  actual:              $haystack"
   echo "  msg:                 $msg"
@@ -151,7 +151,7 @@ ensure_minio() {
   log "building test MinIO server and client"
   docker build -q -f "$REPO_ROOT/test/Dockerfile.minio" \
     -t "$MINIO_IMAGE" "$REPO_ROOT/test" >/dev/null || exit 1
-  if docker ps --format '{{.Names}}' | grep -q "^${MINIO}$"; then
+  if docker ps --format '{{.Names}}' | grep "^${MINIO}$" >/dev/null; then
     return
   fi
   log "starting MinIO"
@@ -1075,7 +1075,7 @@ t_collation_refresh_no_permission_error() {
   sleep 5
   local logs
   logs=$(docker logs "$name" 2>&1)
-  if echo "$logs" | grep -q "collation-refresh:.*Permission denied"; then
+  if echo "$logs" | grep "collation-refresh:.*Permission denied" >/dev/null; then
     ko t_collation_refresh_no_permission_error "collation-refresh temp file was not readable by postgres"
     fail_dump t_collation_refresh_no_permission_error "$name"
     return
@@ -1156,7 +1156,7 @@ t_collation_drift_reindexes_before_refresh() {
   done
   assert_contains "$logs" "non-concurrently (exclusion constraint" "exclusion index took the non-concurrent path" || { ko "$t" "exclusion index path"; fail_dump "$t" "$name"; return; }
   assert_contains "$logs" 'collation-refresh: reindexing postgres."Weird Schema"."w idx" (collation version changed)' "quote-needing index rebuilt" || { ko "$t" "w idx not rebuilt"; fail_dump "$t" "$name"; return; }
-  if echo "$logs" | grep -q "w_u_idx"; then
+  if echo "$logs" | grep "w_u_idx" >/dev/null; then
     ko "$t" "uuid index was rebuilt although uuid is not collatable"
     fail_dump "$t" "$name"; return
   fi
@@ -1249,7 +1249,7 @@ t_collation_drift_failed_reindex_keeps_stamps_stale() {
   logs=$(docker logs "$name" 2>&1)
   assert_contains "$logs" "postgres.public.bt_boom_idx: reindex failed; will retry on next boot" "failing index named in the log" || { ko "$t" "failure line"; fail_dump "$t" "$name"; return; }
   assert_contains "$logs" "collation-refresh: reindexing postgres.public.bt_a_idx (collation version changed)" "the healthy index in the same database was still rebuilt" || { ko "$t" "bt_a_idx"; fail_dump "$t" "$name"; return; }
-  if echo "$logs" | grep -q "collation version stamps refreshed"; then
+  if echo "$logs" | grep "collation version stamps refreshed" >/dev/null; then
     ko "$t" "stamps were reported refreshed despite a failed rebuild"
     fail_dump "$t" "$name"; return
   fi
@@ -2127,12 +2127,12 @@ t_recovery_target_apostrophe_escaped() {
   #      its own setting.
   local recovery_conf
   recovery_conf=$(docker run --rm -v "$rest_vol:/data" alpine cat /data/conf.d/pgbackrest-recovery.conf 2>/dev/null)
-  if echo "$recovery_conf" | grep -qE "^archive_command"; then
+  if echo "$recovery_conf" | grep -E "^archive_command" >/dev/null; then
     ko t_recovery_target_apostrophe_escaped "apostrophe injection produced a top-level archive_command directive"
     echo "  conf: $recovery_conf"
     return
   fi
-  if ! echo "$recovery_conf" | grep -q "''; archive_command = ''rm"; then
+  if ! echo "$recovery_conf" | grep "''; archive_command = ''rm" >/dev/null; then
     ko t_recovery_target_apostrophe_escaped "apostrophe was not doubled (expected ' → '')"
     echo "  conf: $recovery_conf"
     return
@@ -2597,7 +2597,7 @@ t_watcher_gap_recovery_full() {
     logs=$(docker logs "$name" 2>&1)
     now_diff_count=$(echo "$logs" | grep -c "backup --type=diff completed" || true)
     if [ "$now_diff_count" -gt "$before_diff_count" ] \
-       && echo "$logs" | grep -q "cleared by gap-recovery diff"; then
+       && echo "$logs" | grep "cleared by gap-recovery diff" >/dev/null; then
       hit=1; break
     fi
     sleep 3
@@ -3032,7 +3032,7 @@ t_watcher_archive_failure_without_wal_loss_takes_no_backup() {
   # reached the last archived WAL.
   local handoff
   handoff=$(docker exec "$name" psql -U postgres -At -c "SELECT last_archived_wal FROM pg_stat_archiver" 2>/dev/null)
-  if ! mc "mc find local/${BUCKET}/pgbackrest --name '${handoff}-*' 2>/dev/null" | grep -q "$handoff"; then
+  if ! mc "mc find local/${BUCKET}/pgbackrest --name '${handoff}-*' 2>/dev/null" | grep "$handoff" >/dev/null; then
     ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "last archived WAL ${handoff} is not in the bucket"
     fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"
     return
@@ -4902,9 +4902,9 @@ t_pitr_target_xid_routes_xid_through_stack() {
   while [ "$(date +%s)" -lt "$deadline" ]; do
     local logs
     logs=$(docker logs "$rest_name" 2>&1)
-    echo "$logs" | grep -q "using recovery_target_xid=${target_xid}" && saw_wrapper=1
-    echo "$logs" | grep -qE "pgbackrest .*--type=xid"               && saw_pgbackrest=1
-    echo "$logs" | grep -qE "starting point-in-time recovery to XID ${target_xid}" && saw_postgres=1
+    echo "$logs" | grep "using recovery_target_xid=${target_xid}" >/dev/null && saw_wrapper=1
+    echo "$logs" | grep -E "pgbackrest .*--type=xid" >/dev/null               && saw_pgbackrest=1
+    echo "$logs" | grep -E "starting point-in-time recovery to XID ${target_xid}" >/dev/null && saw_postgres=1
     [ "$saw_wrapper" = 1 ] && [ "$saw_pgbackrest" = 1 ] && [ "$saw_postgres" = 1 ] && break
     sleep 2
   done
@@ -4936,7 +4936,7 @@ t_pitr_target_xid_routes_xid_through_stack() {
     ko t_pitr_target_xid_routes_xid_through_stack "postgresql.auto.conf missing or unreadable"
     return
   fi
-  if ! echo "$auto_conf" | grep -qE "^recovery_target_xid = '${target_xid}'$"; then
+  if ! echo "$auto_conf" | grep -E "^recovery_target_xid = '${target_xid}'$" >/dev/null; then
     ko t_pitr_target_xid_routes_xid_through_stack "auto.conf missing 'recovery_target_xid = ${target_xid}'"
     echo "  auto.conf:"
     echo "$auto_conf" | sed 's/^/    /'
@@ -4945,7 +4945,7 @@ t_pitr_target_xid_routes_xid_through_stack() {
   # The time path's recovery_target_time MUST NOT also be present —
   # both knobs in auto.conf is undefined behavior in postgres and would
   # mean the wrapper failed to suppress _TIME when _XID was set.
-  if echo "$auto_conf" | grep -qE "^recovery_target_time = "; then
+  if echo "$auto_conf" | grep -E "^recovery_target_time = " >/dev/null; then
     ko t_pitr_target_xid_routes_xid_through_stack "auto.conf carries both recovery_target_xid AND recovery_target_time — wrapper did not suppress _TIME"
     return
   fi
