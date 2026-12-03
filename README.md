@@ -113,6 +113,41 @@ psql "postgresql://postgres:<password>@<proxy domain>:<proxy port>/railway?sslmo
 A database restored from a pgBackRest backup gets its own CA on first boot:
 the backup holds the data directory, not `certs/`.
 
+### Post-quantum key exchange
+
+Traffic recorded today can be decrypted later by whoever breaks its key
+exchange, and a quantum computer breaks every classical one. On PostgreSQL 18
+and newer the image offers the hybrid group `X25519MLKEM768` first:
+
+```
+ssl_groups = 'X25519MLKEM768/X25519:prime256v1'
+```
+
+- A client that supports the hybrid group gets it (libpq and other clients
+  built on OpenSSL 3.5 or newer, for instance), also when its first key share
+  is a classical one.
+- Every other client keeps `X25519` or `prime256v1`, on TLS 1.3 and TLS 1.2,
+  as before.
+- A database created by an older image gets the line on its next boot.
+
+Check what a connection negotiated, from a machine with OpenSSL 3.5 or newer:
+
+```
+openssl s_client -starttls postgres -connect <host>:<port> </dev/null 2>/dev/null | grep 'Negotiated TLS1.3 group'
+```
+
+`SSL_GROUPS` replaces the list; `SSL_GROUPS=X25519:prime256v1` is the previous
+behaviour. A value the image's OpenSSL does not accept is ignored with a
+warning. An `ssl_groups` line of your own in `postgresql.conf`, or
+`ALTER SYSTEM SET ssl_groups`, takes precedence.
+
+PostgreSQL 17 and older cannot do this: `ssl_ecdh_curve` takes one elliptic
+curve and nothing else. They keep `prime256v1`.
+
+The certificates stay RSA. Post-quantum signatures only matter against a
+quantum computer that exists while the connection is made, and Postgres
+clients do not support them yet.
+
 ### Server log stream
 
 Postgres writes every log level it has — `LOG` through `PANIC` — to stderr,
