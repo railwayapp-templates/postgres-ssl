@@ -412,7 +412,12 @@ preload_value() {
 # count as pgaudit being preloaded.
 # Usage: preload_has <config_file> <lib>
 preload_has() {
-  preload_value "$1" | tr ',' '\n' | grep -qx -- "$2"
+  # No pipe into grep -q: it exits on the first match, the writer can take
+  # SIGPIPE, and under pipefail (the unit test) that reads as "not found".
+  case ",$(preload_value "$1")," in
+    *",$2,"*) return 0 ;;
+  esac
+  return 1
 }
 
 # Appends an assignment that keeps the current list and adds <lib>.
