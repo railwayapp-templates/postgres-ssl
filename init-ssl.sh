@@ -5,7 +5,10 @@
 #     initdb (writes the certificates and the ssl block in postgresql.conf);
 #   - wrapper.sh, on EVERY boot, as root (keeps or repairs the certificates);
 #   - wrapper.sh after a pgBackRest restore, with INIT_SSL_CERTS_ONLY=1
-#     (certificates only; the restored postgresql.conf is left alone).
+#     (certificates only; the ssl block of the restored postgresql.conf is
+#     left alone).
+# Every run also keeps the TLS key exchange groups line of postgresql.conf
+# current (see apply_ssl_groups).
 #
 # Two rules shape everything below:
 #   1. The CA (root.crt) is what clients pin as sslrootcert. It is replaced
@@ -298,6 +301,108 @@ fi
 # checked against the deploy logs (see README "Verifying the server").
 SSL_CA_FINGERPRINT=$(openssl x509 -noout -fingerprint -sha256 -in "$SSL_ROOT_CRT" 2>/dev/null | cut -d= -f2)
 echo "init-ssl: CA certificate $SSL_ROOT_CRT sha256 fingerprint ${SSL_CA_FINGERPRINT:-unknown}; server certificate valid for [$(cert_sans "$SSL_SERVER_CRT")]"
+
+# ----- TLS key exchange groups (PostgreSQL 18 and newer) ---------------------
+#
+# Traffic recorded today can be decrypted later by whoever breaks the key
+# exchange, and a quantum computer breaks every classical one. PostgreSQL 18
+# takes a list of groups (ssl_groups) and the image's OpenSSL has the hybrid
+# X25519MLKEM768, so offer it first: a client that knows it gets it (the "/"
+# makes the server ask for it even when the client's first key share is a
+# classical one), and every other client keeps X25519 or P-256 as before.
+#
+# PostgreSQL 17 and older cannot do this: ssl_ecdh_curve takes one named
+# elliptic curve and refuses anything else, so nothing is written for them.
+#
+# SSL_GROUPS replaces the list (SSL_GROUPS=X25519:prime256v1 is the old
+# behaviour). The line is rewritten on every boot to match; an ssl_groups
+# line of the operator's own in postgresql.conf, or ALTER SYSTEM, wins.
+SSL_GROUPS_DEFAULT="X25519MLKEM768/X25519:prime256v1"
+SSL_GROUPS_MARK="# set by init-ssl.sh"
+
+# Would this OpenSSL accept the list? Postgres refuses to START on a list its
+# OpenSSL rejects, so nothing is written without asking first. s_client hands
+# -groups to the same parser Postgres hands ssl_groups to, and reports a bad
+# list before it dials anything (the socket path does not exist).
+ssl_groups_accepted() {
+  local out
+  case "$1" in
+    ""|*[!A-Za-z0-9_:/?*.-]*) return 1 ;;
+  esac
+  out=$(openssl s_client -groups "$1" -unix /nonexistent </dev/null 2>&1) || true
+  case "$out" in
+    *SSL_CONF_cmd*|*"nknown option"*|"") return 1 ;;
+  esac
+  return 0
+}
+
+# The list postgresql.conf should carry; empty for "leave ssl_groups alone".
+ssl_groups_wanted() {
+  local major
+  major=$(cat "$PGDATA/PG_VERSION" 2>/dev/null) || return 0
+  case "$major" in
+    ""|*[!0-9]*) return 0 ;;
+  esac
+  [ "$major" -ge 18 ] || return 0
+  if [ -n "${SSL_GROUPS:-}" ]; then
+    if ssl_groups_accepted "$SSL_GROUPS"; then
+      echo "$SSL_GROUPS"
+      return 0
+    fi
+    echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': this OpenSSL does not accept it as a group list; using the default (a bad value must never stop the database)" >&2
+  fi
+  if ssl_groups_accepted "$SSL_GROUPS_DEFAULT"; then
+    echo "$SSL_GROUPS_DEFAULT"
+  fi
+  return 0
+}
+
+apply_ssl_groups() {
+  [ -f "$POSTGRES_CONF_FILE" ] || return 0
+  local wanted line managed others tmp
+  wanted=$(ssl_groups_wanted)
+  managed=$(grep -F "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
+  # An ssl_groups line that is not ours is the operator's decision.
+  # (No pipe into grep -q: see preload_has in wrapper.sh.)
+  others=$(grep -vF "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
+  if grep -E "^[[:space:]]*ssl_groups[[:space:]]*=" <<<"$others" >/dev/null; then
+    wanted=""
+  fi
+  line=""
+  if [ -n "$wanted" ]; then
+    line="ssl_groups = '$wanted' $SSL_GROUPS_MARK"
+  fi
+  [ "$managed" = "$line" ] && return 0
+
+  if [ -z "$managed" ]; then
+    # A file that does not end in a newline would glue our line to its last.
+    if [ -n "$(tail -c 1 "$POSTGRES_CONF_FILE")" ]; then
+      echo >> "$POSTGRES_CONF_FILE"
+    fi
+    echo "$line" >> "$POSTGRES_CONF_FILE"
+  else
+    # Replace our line through a rename: an in-place rewrite that is cut
+    # short would leave a truncated postgresql.conf.
+    tmp="$POSTGRES_CONF_FILE.init-ssl.tmp"
+    (umask 077; grep -vF "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" > "$tmp") || true
+    if [ -n "$line" ]; then
+      echo "$line" >> "$tmp"
+    fi
+    chown --reference="$POSTGRES_CONF_FILE" "$tmp" 2>/dev/null || true
+    chmod --reference="$POSTGRES_CONF_FILE" "$tmp" 2>/dev/null || true
+    sync "$tmp"
+    mv -f "$tmp" "$POSTGRES_CONF_FILE"
+  fi
+  # Same torn-tail-on-snapshot hazard as the ssl block below.
+  sync "$POSTGRES_CONF_FILE"
+  if [ -n "$line" ]; then
+    echo "init-ssl: TLS key exchange groups in postgresql.conf: $wanted"
+  else
+    echo "init-ssl: removed the image's ssl_groups line from postgresql.conf"
+  fi
+}
+
+apply_ssl_groups
 
 if [ "${INIT_SSL_CERTS_ONLY:-}" = "1" ]; then
   exit 0

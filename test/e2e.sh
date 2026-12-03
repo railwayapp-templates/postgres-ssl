@@ -744,6 +744,108 @@ t_ssl_restored_database_names_public_proxy() {
   docker volume rm "$src_vol" "$rest_vol" >/dev/null 2>&1 || true
 }
 
+# ssl_group <container> [s_client args...]: the key exchange a client gets
+# from the server, dialed from inside the server's own container (its openssl
+# is the one that knows the hybrid group). Prints the group, or "refused".
+ssl_group() {
+  local name="$1" out; shift
+  out=$(docker exec "$name" bash -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 "$@" </dev/null 2>&1' _ "$@" || true)
+  if grep -F "Negotiated TLS1.3 group: " <<<"$out" >/dev/null; then
+    out=$(sed -n 's/^Negotiated TLS1.3 group: //p' <<<"$out" | head -1)
+    if [ "$out" = "<NULL>" ]; then echo refused; else echo "$out"; fi
+  elif grep -E "(Peer|Server) Temp Key: " <<<"$out" >/dev/null; then
+    sed -n -E 's/^(Peer|Server) Temp Key: (ECDH, )?([A-Za-z0-9]+),.*/\3/p' <<<"$out" | head -1
+  else
+    echo refused
+  fi
+}
+ssl_groups_lines() { ssl_in_volume "$1" "grep -c '^[[:space:]]*ssl_groups' $SSL_PGDATA/postgresql.conf || true"; }
+
+# PostgreSQL 18+ offers the hybrid post-quantum key exchange first and keeps
+# the classical groups for every client that lacks it; older majors, which
+# cannot take a list, are left exactly as they were.
+t_ssl_hybrid_key_exchange() {
+  local t="${FUNCNAME[0]}" name=t-sslpq-${PG_VERSION}; local vol=${name}-vol
+  local hybrid=X25519MLKEM768 default="X25519MLKEM768/X25519:prime256v1" out
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  if [ "$PG_VERSION" -lt 18 ]; then
+    # ssl_ecdh_curve takes one elliptic curve: nothing to configure, and a
+    # stray SSL_GROUPS must not reach a server that would refuse to start.
+    out=$(ssl_groups_lines "$vol")
+    assert_eq "$out" "0" "PostgreSQL $PG_VERSION has no ssl_groups; postgresql.conf must not carry one" || { ko "$t" ""; return; }
+    ssl_boot "$name" "$vol" -e "SSL_GROUPS=$default" || { ko "$t" "postgres did not start with SSL_GROUPS set"; fail_dump "$t" "$name"; return; }
+    out=$(ssl_groups_lines "$vol")
+    assert_eq "$out" "0" "SSL_GROUPS must be ignored on PostgreSQL $PG_VERSION" || { ko "$t" ""; return; }
+    out=$(ssl_group "$name")
+    assert_eq "$out" "prime256v1" "PostgreSQL $PG_VERSION keeps its classical key exchange" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    ok "$t"
+    docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+    return
+  fi
+
+  # A new database: the hybrid group for a client that knows it, including
+  # one whose first key share is classical; the old groups for the rest.
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a new database must offer the hybrid group first" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_group "$name" -groups "$hybrid")
+  assert_eq "$out" "$hybrid" "a client offering only the hybrid group must connect" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_group "$name" -groups "*X25519:$hybrid")
+  assert_eq "$out" "$hybrid" "a client that supports the hybrid group must get it even when its key share is X25519" || { ko "$t" ""; return; }
+  out=$(ssl_group "$name" -groups X25519)
+  assert_eq "$out" "X25519" "a client without the hybrid group must keep X25519" || { ko "$t" ""; return; }
+  out=$(ssl_group "$name" -groups prime256v1)
+  assert_eq "$out" "prime256v1" "a client with only P-256 must still connect" || { ko "$t" ""; return; }
+  out=$(ssl_group "$name" -tls1_2)
+  assert_eq "$out" "X25519" "a TLS 1.2 client must still connect" || { ko "$t" ""; return; }
+
+  # A restart writes nothing twice.
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not restart"; fail_dump "$t" "$name"; return; }
+  out=$(ssl_groups_lines "$vol")
+  assert_eq "$out" "1" "a restart must not add a second ssl_groups line" || { ko "$t" ""; return; }
+
+  # A database created before this image has no such line: it gets one on
+  # its next boot.
+  docker rm -f "$name" >/dev/null
+  ssl_in_volume "$vol" "sed -i '/ssl_groups/d' $SSL_PGDATA/postgresql.conf && chown postgres:postgres $SSL_PGDATA/postgresql.conf"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start on the older volume"; fail_dump "$t" "$name"; return; }
+  out=$(ssl_group "$name" -groups "$hybrid")
+  assert_eq "$out" "$hybrid" "an existing database must offer the hybrid group after one boot" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" stat -c %U "$SSL_PGDATA/postgresql.conf")
+  assert_eq "$out" "postgres" "postgresql.conf must stay owned by postgres" || { ko "$t" ""; return; }
+
+  # SSL_GROUPS replaces the list, here back to the classical groups.
+  ssl_boot "$name" "$vol" -e "SSL_GROUPS=X25519:prime256v1" || { ko "$t" "postgres did not start with SSL_GROUPS"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "X25519:prime256v1" "SSL_GROUPS must replace the list" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_group "$name" -groups "$hybrid")
+  assert_eq "$out" "refused" "with the hybrid group removed, a hybrid-only client must be refused" || { ko "$t" ""; return; }
+  out=$(ssl_groups_lines "$vol")
+  assert_eq "$out" "1" "replacing the list must not leave the old line behind" || { ko "$t" ""; return; }
+  out=$(docker exec "$name" stat -c %U "$SSL_PGDATA/postgresql.conf")
+  assert_eq "$out" "postgres" "postgresql.conf must stay owned by postgres after a rewrite" || { ko "$t" ""; return; }
+
+  # Postgres refuses to start on a list its OpenSSL rejects, so a bad value
+  # is dropped with a warning and the default takes its place.
+  ssl_boot "$name" "$vol" -e "SSL_GROUPS=NOPE768:X25519" || { ko "$t" "a bad SSL_GROUPS stopped the boot"; fail_dump "$t" "$name"; return; }
+  logs_have "$name" -F "ignoring SSL_GROUPS='NOPE768:X25519'" || { ko "$t" "no warning for the bad SSL_GROUPS"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a bad SSL_GROUPS must fall back to the default" || { ko "$t" ""; return; }
+
+  # An ssl_groups line of the operator's own is theirs: ours goes away.
+  docker rm -f "$name" >/dev/null
+  ssl_in_volume "$vol" "echo \"ssl_groups = 'prime256v1'\" >> $SSL_PGDATA/postgresql.conf"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start with the operator's line"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "prime256v1" "the operator's ssl_groups line must win" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_groups_lines "$vol")
+  assert_eq "$out" "1" "the image's line must be removed beside the operator's" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
 t_runtime_lock_blocks_overlapping_boot() {
   # Two containers on the same volume: the second must not touch the data
   # directory or start postgres until every process of the first is gone.
@@ -5917,6 +6019,7 @@ ALL_TESTS=(
   t_ssl_bad_extra_sans_never_stop_boot
   t_ssl_reinit_keeps_ca
   t_ssl_restored_database_names_public_proxy
+  t_ssl_hybrid_key_exchange
   t_log_to_stdout_moves_server_stream
   t_runtime_lock_blocks_overlapping_boot
   t_unasked_clean_exit_is_nonzero

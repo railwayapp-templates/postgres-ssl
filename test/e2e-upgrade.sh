@@ -579,6 +579,16 @@ t_upgrade_happy_path() {
   assert_eq "$(psql_in happy-pg 'SELECT count(*) FROM embeddings')" "1" "pgvector rows survived" || return 1
   assert_contains "$(psql_in happy-pg "SELECT v <-> '[1,2,3]' FROM embeddings LIMIT 1")" "0" "pgvector operator works on TO major" || return 1
   assert_contains "$(psql_in happy-pg 'SHOW server_version')" "$TO_VERSION." "server is TO major" || return 1
+  # The upgrade promotes a freshly initdb'd data directory, so its
+  # postgresql.conf starts without the image's TLS key exchange line. A
+  # database that lands on PostgreSQL 18 must offer the hybrid post-quantum
+  # group from its first boot there (older majors cannot take a group list).
+  if [ "$TO_VERSION" -ge 18 ]; then
+    local kex
+    assert_eq "$(psql_in happy-pg 'SHOW ssl_groups')" "X25519MLKEM768/X25519:prime256v1" "upgraded database offers the hybrid group first" || return 1
+    kex=$(docker exec happy-pg bash -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 -groups X25519MLKEM768 </dev/null 2>&1' || true)
+    assert_contains "$kex" "Negotiated TLS1.3 group: X25519MLKEM768" "upgraded database negotiates the hybrid key exchange" || return 1
+  fi
   stop_pg happy-pg
 }
 
