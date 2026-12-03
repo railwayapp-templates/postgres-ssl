@@ -22,15 +22,96 @@ The Dockerfiles contained in this repository start with the official Postgres
 image as base. Then the `init-ssl.sh` script is copied into the
 `docker-entrypoint-initdb.d/` directory to be executed upon initialization.
 
-### Certificate expiry
+### Certificates
 
-By default, the cert expiry is set to 820 days. You can control this by
-configuring the `SSL_CERT_DAYS` environment variable as needed.
+On first boot `init-ssl.sh` creates a certificate authority (`root.crt`,
+`root.key`) and a server certificate signed by it (`server.crt`,
+`server.key`) in `/var/lib/postgresql/data/certs`, and turns `ssl` on.
+`wrapper.sh` runs the same script on every boot to keep them right.
+
+The server certificate names every hostname the service is reached by:
+
+| Name | Source |
+| --- | --- |
+| `localhost` | always |
+| the private domain | `RAILWAY_PRIVATE_DOMAIN` |
+| the public TCP proxy domain | `RAILWAY_TCP_PROXY_DOMAIN` |
+| anything else | `SSL_CERT_EXTRA_SANS`, comma- or space-separated hostnames or IP addresses |
+
+The TCP proxy forwards bytes without touching them, so a client on the public
+internet ends its TLS session at Postgres and sees this certificate. With the
+proxy domain in it, `sslmode=verify-full` works through the public URL.
+
+An entry in `SSL_CERT_EXTRA_SANS` that is not a hostname or an IP address is
+skipped with a warning in the log. It never stops the database.
 
 ### Certificate renewal
 
-When a redeploy or restart is done the certificates expiry is checked, if it has
-expired or will expire in 30 days a new certificate is automatically generated.
+On every boot the server certificate is issued again when it:
+
+- expires within 30 days,
+- does not name the hostnames above (a TCP proxy was attached, removed or
+  replaced, or `SSL_CERT_EXTRA_SANS` changed), or
+- was issued by an older version of this image, which marked it as a CA.
+  Strict verifiers such as rustls refuse that in a server certificate.
+
+Attaching a TCP proxy redeploys the service, so the proxy domain is in the
+certificate from the first boot that has a proxy.
+
+**The CA is kept.** A new server certificate is signed by the CA already on
+the volume, so a client that holds `root.crt` keeps verifying the server
+across renewals and hostname changes. The CA itself is replaced only when it
+is missing, damaged, or within 30 days of its own expiry; the log then says
+`generating a NEW CA`, and clients need the new `root.crt`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SSL_CERT_DAYS` | `820` | lifetime of the server certificate |
+| `SSL_CA_DAYS` | `3650` | lifetime of a CA created from now on; never shorter than `SSL_CERT_DAYS` |
+
+A CA created by an older version of this image has the lifetime it was
+created with (`SSL_CERT_DAYS` at the time). It is replaced when it reaches
+its last 30 days.
+
+### Verifying the server
+
+`sslmode=require` encrypts the connection and accepts any certificate.
+`sslmode=verify-full` also checks that the certificate is signed by a CA the
+client trusts and names the host it dialed. For that the client needs this
+database's `root.crt`. It is public: it holds no secret.
+
+Get it one of these ways:
+
+- From a shell in the container (`railway ssh`):
+  `cat /var/lib/postgresql/data/certs/root.crt`
+- Over SQL, as the superuser:
+  `SELECT pg_read_file('/var/lib/postgresql/data/certs/root.crt');`
+- From the server itself, which sends its CA in the TLS handshake:
+
+  ```
+  openssl s_client -starttls postgres -connect <host>:<port> -showcerts </dev/null
+  ```
+
+  The last certificate printed is the CA. A copy fetched this way is only as
+  trustworthy as the network it crossed, so check it against the deploy logs
+  before trusting it. Every boot logs the CA's fingerprint:
+
+  ```
+  init-ssl: CA certificate /var/lib/postgresql/data/certs/root.crt sha256 fingerprint 4A:21:...
+  ```
+
+  ```
+  openssl x509 -noout -fingerprint -sha256 -in root.crt
+  ```
+
+Then connect with it:
+
+```
+psql "postgresql://postgres:<password>@<proxy domain>:<proxy port>/railway?sslmode=verify-full&sslrootcert=root.crt"
+```
+
+A database restored from a pgBackRest backup gets its own CA on first boot:
+the backup holds the data directory, not `certs/`.
 
 ### Server log stream
 

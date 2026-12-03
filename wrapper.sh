@@ -305,17 +305,16 @@ if [ -f "$PGDATA/postmaster.pid" ]; then
   rm -f "$PGDATA/postmaster.pid" 2>/dev/null || true
 fi
 
-# Regenerate if the certificate is not a x509v3 certificate
-if [ -f "$SSL_DIR/server.crt" ] && ! openssl x509 -noout -text -in "$SSL_DIR/server.crt" | grep -q "DNS:localhost"; then
-  echo "Did not find a x509v3 certificate, regenerating certificates..."
-  bash "$INIT_SSL_SCRIPT"
-fi
-
-# Regenerate if the certificate has expired or will expire
-# 2592000 seconds = 30 days
-if [ -f "$SSL_DIR/server.crt" ] && ! openssl x509 -checkend 2592000 -noout -in "$SSL_DIR/server.crt"; then
-  echo "Certificate has or will expire soon, regenerating certificates..."
-  bash "$INIT_SSL_SCRIPT"
+# Keep the certificates right for THIS boot. init-ssl.sh decides what, if
+# anything, has to be issued again: a server certificate that is about to
+# expire, is not x509v3, or does not name every hostname this service is
+# reached by today (the private domain, and the public TCP proxy domain,
+# which only exists once a proxy is attached and can change afterwards). All
+# of those re-sign with the CA already on the volume; the CA itself is only
+# replaced when it is missing, damaged or about to expire, because clients
+# pin it. Certificates only: postgresql.conf is handled just below.
+if [ -f "$SSL_DIR/server.crt" ]; then
+  INIT_SSL_CERTS_ONLY=1 bash "$INIT_SSL_SCRIPT"
 fi
 
 # Generate a certificate if the database was initialized but is missing a certificate
@@ -1886,32 +1885,14 @@ configure_pgbackrest_recovery
 # empty, so its "postgresql.conf exists AND cert missing → regenerate" branch
 # didn't fire. Re-check now that the volume is in its final state. We only
 # regenerate cert files; postgresql.conf is already restored from source and
-# already references these paths, so we don't re-run init-ssl.sh (which would
-# append duplicate ssl_*_file lines and clobber any custom
-# shared_preload_libraries with the image's own list).
+# already references these paths, so init-ssl.sh runs in its certificates-only
+# mode (the full run would append duplicate ssl_*_file lines and clobber any
+# custom shared_preload_libraries with the image's own list). It is the same
+# code every other boot runs, so the restored database's certificate names
+# the same hostnames as any other: the private domain and the public proxy.
 if [ -f "$POSTGRES_CONF_FILE" ] && [ ! -f "$SSL_DIR/server.crt" ]; then
   echo "Generating SSL certs after restore (cert files were not in pgbackrest backup)..."
-  sudo mkdir -p "$SSL_DIR"
-  sudo chown postgres:postgres "$SSL_DIR"
-  openssl req -new -x509 -days "${SSL_CERT_DAYS:-820}" -nodes -text \
-    -out "$SSL_DIR/root.crt" -keyout "$SSL_DIR/root.key" -subj "/CN=root-ca"
-  chmod og-rwx "$SSL_DIR/root.key"
-  openssl req -new -nodes -text \
-    -out "$SSL_DIR/server.csr" -keyout "$SSL_DIR/server.key" -subj "/CN=localhost"
-  chown postgres:postgres "$SSL_DIR/server.key"
-  chmod og-rwx "$SSL_DIR/server.key"
-  cat >| "$SSL_DIR/v3.ext" <<EOF
-[v3_req]
-authorityKeyIdentifier = keyid, issuer
-basicConstraints = critical, CA:TRUE
-keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment
-subjectAltName = DNS:localhost
-EOF
-  openssl x509 -req -in "$SSL_DIR/server.csr" -extfile "$SSL_DIR/v3.ext" \
-    -extensions v3_req -text -days "${SSL_CERT_DAYS:-820}" \
-    -CA "$SSL_DIR/root.crt" -CAkey "$SSL_DIR/root.key" -CAcreateserial \
-    -out "$SSL_DIR/server.crt"
-  chown postgres:postgres "$SSL_DIR/server.crt"
+  INIT_SSL_CERTS_ONLY=1 bash "$INIT_SSL_SCRIPT"
 fi
 
 # Unset PG* libpq env vars BEFORE forking pgbackrest's stanza-create / watcher
