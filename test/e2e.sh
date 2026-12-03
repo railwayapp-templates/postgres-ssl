@@ -427,6 +427,323 @@ t_vanilla_boot() {
   docker volume rm "$vol" >/dev/null
 }
 
+# ----- certificates ----------------------------------------------------------
+#
+# The TCP proxy forwards bytes, so a client on the public internet ends its
+# TLS session at postgres and verifies the certificate init-ssl.sh issued.
+# These tests dial the server by the names Railway hands out (docker network
+# aliases stand in for the private domain and the proxy domain) from a second
+# container that holds nothing but a copy of root.crt.
+
+SSL_CERTS_DIR=/var/lib/postgresql/data/certs
+# The layout Railway's template runs: the data directory one level below the
+# volume root, beside certs/.
+SSL_PGDATA=/var/lib/postgresql/data/pgdata
+SSL_PRIVATE_NAME=postgres.railway.internal
+SSL_PROXY_NAME=hopper.proxy.rlwy.net
+
+# ssl_boot <name> <vol> [docker run args...]: (re)create the server container
+# on <vol>, answering to every name the tests dial.
+ssl_boot() {
+  local name="$1" vol="$2"; shift 2
+  # Every server here answers to the same names, so a server left behind by
+  # a failed test would share them with this one and take half the dials.
+  docker rm -f $(docker ps -aq --filter "label=postgres-ssl-e2e-ssl=1") >/dev/null 2>&1 || true
+  docker run -d --name "$name" --label postgres-ssl-e2e=1 --label postgres-ssl-e2e-ssl=1 --network "$NET" \
+    --network-alias "$SSL_PRIVATE_NAME" --network-alias "$SSL_PROXY_NAME" \
+    --network-alias other.proxy.rlwy.net \
+    -e POSTGRES_PASSWORD=test -e "PGDATA=$SSL_PGDATA" \
+    -v "$vol:/var/lib/postgresql/data" \
+    "$@" "$IMAGE" >/dev/null
+  wait_for_pg "$name"
+}
+
+ssl_ca_pem() { docker exec "$1" cat "$SSL_CERTS_DIR/root.crt"; }
+ssl_ca_fingerprint() {
+  docker exec "$1" openssl x509 -noout -fingerprint -sha256 -in "$SSL_CERTS_DIR/root.crt" | cut -d= -f2
+}
+ssl_server_sans() {
+  docker exec "$1" openssl x509 -noout -ext subjectAltName -in "$SSL_CERTS_DIR/server.crt" \
+    | tail -n +2 | tr -d ' \n'
+}
+
+# ssl_verify_full <host> <ca pem>: a client with only the CA, verifying both
+# the chain and the hostname it dialed. Prints psql's output.
+ssl_verify_full() {
+  local host="$1" ca="$2"
+  docker run --rm --label postgres-ssl-e2e=1 --network "$NET" \
+    -e "CA_PEM=$ca" -e PGPASSWORD=test -e PGCONNECT_TIMEOUT=10 \
+    --entrypoint bash "$IMAGE" -c \
+    'printf "%s\n" "$CA_PEM" > /tmp/root.crt && psql "host='"$host"' user=postgres dbname=postgres sslmode=verify-full sslrootcert=/tmp/root.crt" -At -c "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"' 2>&1
+}
+
+# Run a command in a throwaway root shell over a stopped server's volume.
+ssl_in_volume() {
+  local vol="$1"; shift
+  docker run --rm --label postgres-ssl-e2e=1 -u root -v "$vol:/var/lib/postgresql/data" \
+    --entrypoint bash "$IMAGE" -c "$*"
+}
+
+t_ssl_public_proxy_verify_full() {
+  local t="${FUNCNAME[0]}" name=t-sslproxy-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  local ca out host
+  ca=$(ssl_ca_pem "$name")
+  for host in "$SSL_PRIVATE_NAME" "$SSL_PROXY_NAME"; do
+    out=$(ssl_verify_full "$host" "$ca")
+    assert_eq "$out" "t" "sslmode=verify-full must connect when dialing $host" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  done
+  # The hostname check is real: a name the certificate does not carry is refused.
+  out=$(ssl_verify_full other.proxy.rlwy.net "$ca")
+  assert_contains "$out" "does not match host name" "a hostname outside the certificate must be refused" || { ko "$t" ""; return; }
+
+  # A server certificate marked as a CA is refused by strict verifiers (rustls).
+  out=$(docker exec "$name" openssl x509 -noout -ext basicConstraints,extendedKeyUsage -in "$SSL_CERTS_DIR/server.crt")
+  assert_contains "$out" "CA:FALSE" "the server certificate must not be a CA" || { ko "$t" ""; return; }
+  assert_contains "$out" "TLS Web Server Authentication" "the server certificate must be for server authentication" || { ko "$t" ""; return; }
+  out=$(docker exec "$name" openssl verify -x509_strict -purpose sslserver -CAfile "$SSL_CERTS_DIR/root.crt" "$SSL_CERTS_DIR/server.crt" 2>&1)
+  assert_contains "$out" ": OK" "the chain must pass openssl's strict server verification" || { ko "$t" ""; return; }
+
+  # The CA reaches the client two ways, and they must agree: the fingerprint
+  # in the deploy logs, and the CA the server sends in the TLS handshake.
+  local fp wire_fp
+  fp=$(ssl_ca_fingerprint "$name")
+  logs_have "$name" "sha256 fingerprint $fp" || { ko "$t" "boot log does not carry the CA fingerprint $fp"; fail_dump "$t" "$name"; return; }
+  wire_fp=$(docker run --rm --label postgres-ssl-e2e=1 --network "$NET" --entrypoint bash "$IMAGE" -c \
+    'openssl s_client -starttls postgres -connect '"$SSL_PROXY_NAME"':5432 -showcerts </dev/null 2>/dev/null \
+       | awk "/BEGIN CERTIFICATE/{c=\"\"} {c=c \$0 \"\n\"} /END CERTIFICATE/{last=c} END{printf \"%s\", last}" \
+       | openssl x509 -noout -fingerprint -sha256 | cut -d= -f2')
+  assert_eq "$wire_fp" "$fp" "the CA sent in the handshake must be the one named in the logs" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+t_ssl_proxy_attached_later_keeps_ca() {
+  local t="${FUNCNAME[0]}" name=t-ssllater-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  # Day one: private networking only, the way every database starts.
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" \
+    || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  local ca fp out
+  ca=$(ssl_ca_pem "$name"); fp=$(ssl_ca_fingerprint "$name")
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_contains "$out" "does not match host name" "before a proxy exists the proxy name is not in the certificate" || { ko "$t" ""; return; }
+
+  # A TCP proxy is attached: the service redeploys with the proxy variables.
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start with a proxy attached"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "attaching a proxy must not replace the CA clients pinned" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  # The client still holds the CA it copied on day one.
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full through the proxy name with the CA pinned before the proxy existed" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PRIVATE_NAME" "$ca")
+  assert_eq "$out" "t" "the private name must keep verifying" || { ko "$t" ""; return; }
+
+  # The proxy is replaced by one on another hostname.
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e RAILWAY_TCP_PROXY_DOMAIN=other.proxy.rlwy.net \
+    || { ko "$t" "postgres did not start with the new proxy"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "changing the proxy must not replace the CA" || { ko "$t" ""; return; }
+  out=$(ssl_verify_full other.proxy.rlwy.net "$ca")
+  assert_eq "$out" "t" "verify-full through the new proxy name" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_contains "$out" "does not match host name" "the old proxy name must be gone from the certificate" || { ko "$t" ""; return; }
+
+  # Nothing changed: nothing is issued.
+  local before after
+  before=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e RAILWAY_TCP_PROXY_DOMAIN=other.proxy.rlwy.net \
+    || { ko "$t" "postgres did not restart"; fail_dump "$t" "$name"; return; }
+  after=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  assert_eq "$after" "$before" "an unchanged service must keep its server certificate" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+# Volumes created before this change hold a server certificate that names
+# localhost (plus the private domain) and is marked CA:TRUE. The next boot
+# must fix the certificate and leave the CA alone.
+t_ssl_legacy_certificate_resigned_under_same_ca() {
+  local t="${FUNCNAME[0]}" name=t-ssllegacy-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker rm -f "$name" >/dev/null
+  # Exactly what the previous init-ssl.sh ran, as root, the way wrapper.sh's
+  # renewal ran it (root-owned root.key).
+  ssl_in_volume "$vol" '
+    set -e; cd '"$SSL_CERTS_DIR"'; rm -f ./*
+    openssl req -new -x509 -days 820 -nodes -text -out root.crt -keyout root.key -subj "/CN=root-ca" 2>/dev/null
+    chmod 600 root.key
+    openssl req -new -nodes -text -out server.csr -keyout server.key -subj "/CN=localhost" 2>/dev/null
+    chown postgres:postgres server.key; chmod 600 server.key
+    printf "[v3_req]\nauthorityKeyIdentifier = keyid, issuer\nbasicConstraints = critical, CA:TRUE\nkeyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment\nsubjectAltName = DNS:localhost\n" > v3.ext
+    openssl x509 -req -in server.csr -extfile v3.ext -extensions v3_req -text -days 820 -CA root.crt -CAkey root.key -CAcreateserial -out server.crt 2>/dev/null
+    chown postgres:postgres server.crt' || { ko "$t" "could not write the legacy certificates"; return; }
+  local ca fp out
+  ca=$(ssl_in_volume "$vol" "cat $SSL_CERTS_DIR/root.crt")
+  fp=$(ssl_in_volume "$vol" "openssl x509 -noout -fingerprint -sha256 -in $SSL_CERTS_DIR/root.crt | cut -d= -f2")
+
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start on the legacy certificates"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "the legacy CA must be kept" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" openssl x509 -noout -ext basicConstraints -in "$SSL_CERTS_DIR/server.crt")
+  assert_contains "$out" "CA:FALSE" "the legacy CA:TRUE server certificate must be re-issued" || { ko "$t" ""; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full through the proxy with the legacy CA a client already holds" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+t_ssl_renewal_keeps_ca_until_ca_expires() {
+  local t="${FUNCNAME[0]}" name=t-sslrenew-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  # A server certificate already inside the 30-day renewal window, under a
+  # CA with years left: every boot renews the certificate, never the CA.
+  ssl_boot "$name" "$vol" -e SSL_CERT_DAYS=20 -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  local ca fp serial out
+  ca=$(ssl_ca_pem "$name"); fp=$(ssl_ca_fingerprint "$name")
+  serial=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  docker exec "$name" openssl x509 -noout -checkend $((3000 * 86400)) -in "$SSL_CERTS_DIR/root.crt" >/dev/null \
+    || { ko "$t" "the CA must outlive the server certificate by years (SSL_CA_DAYS default)"; return; }
+
+  ssl_boot "$name" "$vol" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start for the renewal"; fail_dump "$t" "$name"; return; }
+  [ "$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")" != "$serial" ] \
+    || { ko "$t" "the expiring server certificate was not renewed"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" openssl x509 -noout -checkend $((800 * 86400)) -in "$SSL_CERTS_DIR/server.crt" >/dev/null \
+    || { ko "$t" "the renewed server certificate must run the default 820 days"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "renewing the server certificate must not replace the CA" || { ko "$t" ""; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "the CA pinned before the renewal must still verify the server" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # A CA that is itself about to expire cannot be saved: a new one is issued,
+  # and the log says clients must fetch it.
+  docker rm -f "$name" >/dev/null
+  ssl_in_volume "$vol" "rm -f $SSL_CERTS_DIR/*"
+  ssl_boot "$name" "$vol" -e SSL_CA_DAYS=20 -e SSL_CERT_DAYS=10 -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start with the short CA"; fail_dump "$t" "$name"; return; }
+  fp=$(ssl_ca_fingerprint "$name")
+  ssl_boot "$name" "$vol" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start when the CA was expiring"; fail_dump "$t" "$name"; return; }
+  [ "$(ssl_ca_fingerprint "$name")" != "$fp" ] || { ko "$t" "a CA within 30 days of expiry must be replaced"; return; }
+  logs_have "$name" "generating a NEW CA" || { ko "$t" "replacing the CA must be announced in the log"; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$(ssl_ca_pem "$name")")
+  assert_eq "$out" "t" "verify-full with the new CA" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+# A bad name in a variable costs that name, never the boot.
+t_ssl_bad_extra_sans_never_stop_boot() {
+  local t="${FUNCNAME[0]}" name=t-sslextra-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" \
+    -e 'SSL_CERT_EXTRA_SANS=other.proxy.rlwy.net, bad/name,*.db.example.com 10.0.0.7,999.1.1.1,DB.Example.COM' \
+    || { ko "$t" "postgres did not start with invalid names in SSL_CERT_EXTRA_SANS"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_server_sans "$name")" \
+    "DNS:*.db.example.com,DNS:db.example.com,DNS:localhost,DNS:other.proxy.rlwy.net,DNS:$SSL_PRIVATE_NAME,IPAddress:10.0.0.7" \
+    "valid extra names are issued, invalid ones dropped" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "ignoring 'bad/name'" || { ko "$t" "the dropped name must be reported"; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "ignoring '999.1.1.1'" || { ko "$t" "the dropped address must be reported"; fail_dump "$t" "$name"; return; }
+  local out
+  out=$(ssl_verify_full other.proxy.rlwy.net "$(ssl_ca_pem "$name")")
+  assert_eq "$out" "t" "verify-full through an extra name" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # A value that looks like an address and that openssl refuses: the
+  # certificate is issued for the platform names alone and postgres starts.
+  local fp; fp=$(ssl_ca_fingerprint "$name")
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e 'SSL_CERT_EXTRA_SANS=:::::' \
+    || { ko "$t" "postgres did not start when openssl refused SSL_CERT_EXTRA_SANS"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_server_sans "$name")" "DNS:localhost,DNS:$SSL_PRIVATE_NAME" "fallback to the platform names" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "openssl refused SSL_CERT_EXTRA_SANS" || { ko "$t" "the refusal must be reported"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "a refused extra name must not replace the CA" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+# The data directory is emptied and initdb runs again on a volume that kept
+# its certs/ (the CA was created by root, so its key is not readable by the
+# postgres user initdb's scripts run as). The CA must survive, and the
+# certificate pass that wrapper.sh runs before initdb must not leave anything
+# in the data directory: initdb refuses a non-empty one.
+t_ssl_reinit_keeps_ca() {
+  local t="${FUNCNAME[0]}" name=t-sslreinit-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" \
+    || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  local ca fp out
+  ca=$(ssl_ca_pem "$name"); fp=$(ssl_ca_fingerprint "$name")
+  docker rm -f "$name" >/dev/null
+
+  # Server certificate kept: wrapper.sh's pass runs with an empty PGDATA.
+  ssl_in_volume "$vol" "rm -rf $SSL_PGDATA && chown root:root $SSL_CERTS_DIR/root.key"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "initdb did not run on a volume that kept its certificates"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "re-initializing the data directory must keep the CA" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full with the CA pinned before the re-init" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  docker rm -f "$name" >/dev/null
+
+  # Server certificate gone: initdb's own run (postgres user) signs with the
+  # root-owned CA key.
+  ssl_in_volume "$vol" "rm -rf $SSL_PGDATA $SSL_CERTS_DIR/server.crt $SSL_CERTS_DIR/server.key && chown root:root $SSL_CERTS_DIR/root.key"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "initdb did not run with a CA key owned by root"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "initdb must sign with the CA on the volume, not replace it" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full after initdb signed with the existing CA" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+# pgBackRest does not carry certs/ (it backs up PGDATA only), so a restored
+# database issues certificates on its first boot. They must name the same
+# hostnames as any other database's.
+t_ssl_restored_database_names_public_proxy() {
+  local t="${FUNCNAME[0]}"
+  setup_pitr_source >&2 || { ko "$t" "setup_pitr_source failed"; return; }
+  read -r src_name src_vol < "/tmp/pitr-source-${PG_VERSION}"
+  local target; target=$(cat "/tmp/pitr-target-${PG_VERSION}")
+  local src_path; src_path=$(pitr_source_path)
+  local rest_name=t-sslrest-${PG_VERSION}; local rest_vol=${rest_name}-vol
+  new_volume "$rest_vol"
+  docker rm -f "$src_name" >/dev/null 2>&1 || true
+
+  ssl_boot "$rest_name" "$rest_vol" \
+    -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    -e "WAL_RECOVER_FROM_BUCKET=$BUCKET" \
+    -e "WAL_RECOVER_FROM_ENDPOINT=http://${MINIO}:9000" \
+    -e WAL_RECOVER_FROM_REGION=us-east-1 \
+    -e WAL_RECOVER_FROM_KEY=$MINIO_USER \
+    -e WAL_RECOVER_FROM_SECRET=$MINIO_PASS \
+    -e "WAL_RECOVER_FROM_PATH=$src_path" \
+    -e PGBACKREST_REPO1_S3_URI_STYLE=path \
+    -e "POSTGRES_RECOVERY_TARGET_TIME=$target" \
+    || { ko "$t" "restored pg did not start"; fail_dump "$t" "$rest_name"; return; }
+  wait_for_promoted "$rest_name" || { ko "$t" "restored pg did not promote"; fail_dump "$t" "$rest_name"; return; }
+  logs_have "$rest_name" "Generating SSL certs after restore" \
+    || { ko "$t" "the boot did not take the post-restore certificate path"; fail_dump "$t" "$rest_name"; return; }
+
+  local out host
+  for host in "$SSL_PRIVATE_NAME" "$SSL_PROXY_NAME"; do
+    out=$(ssl_verify_full "$host" "$(ssl_ca_pem "$rest_name")")
+    assert_eq "$out" "t" "verify-full against the restored database when dialing $host" || { ko "$t" ""; fail_dump "$t" "$rest_name"; return; }
+  done
+
+  ok "$t"
+  docker rm -f "$rest_name" >/dev/null
+  docker volume rm "$src_vol" "$rest_vol" >/dev/null 2>&1 || true
+}
+
 t_runtime_lock_blocks_overlapping_boot() {
   # Two containers on the same volume: the second must not touch the data
   # directory or start postgres until every process of the first is gone.
@@ -5593,6 +5910,13 @@ t_log_to_stdout_moves_server_stream() {
 
 ALL_TESTS=(
   t_vanilla_boot
+  t_ssl_public_proxy_verify_full
+  t_ssl_proxy_attached_later_keeps_ca
+  t_ssl_legacy_certificate_resigned_under_same_ca
+  t_ssl_renewal_keeps_ca_until_ca_expires
+  t_ssl_bad_extra_sans_never_stop_boot
+  t_ssl_reinit_keeps_ca
+  t_ssl_restored_database_names_public_proxy
   t_log_to_stdout_moves_server_stream
   t_runtime_lock_blocks_overlapping_boot
   t_unasked_clean_exit_is_nonzero
