@@ -107,6 +107,21 @@ assert_file_present() {
   return 1
 }
 
+# Every container gets PGDATA at the volume root unless the test says
+# otherwise (a later -e PGDATA=... wins). That is what the tests that leave
+# PGDATA alone have always meant, and what the PostgreSQL 17 and older base
+# images default to. PostgreSQL 18's base image moved its default to
+# /var/lib/postgresql/18/docker, outside the volume, where wrapper.sh refuses
+# to boot: without this, no test that leaves PGDATA alone can run on 18.
+docker() {
+  if [ "${1:-}" = run ]; then
+    shift
+    command docker run -e "PGDATA=/var/lib/postgresql/data" "$@"
+  else
+    command docker "$@"
+  fi
+}
+
 # ----- environment management ------------------------------------------------
 ensure_image() {
   if docker image inspect "$IMAGE" >/dev/null 2>&1; then
