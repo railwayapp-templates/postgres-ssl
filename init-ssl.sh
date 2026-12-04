@@ -424,10 +424,15 @@ apply_ssl_groups() {
   wanted="${wanted#* }"
   managed=$(grep -F "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
   # A line for the same setting that is not ours is the operator's decision.
-  # Postgres reads parameter names in any case and the "=" as optional.
+  # Postgres reads parameter names in any case and the "=" as optional, and
+  # PostgreSQL 18 reads ssl_ecdh_curve as another name for ssl_groups.
   # (No pipe into grep -q: see preload_has in wrapper.sh.)
   others=$(grep -vF "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
-  if [ -n "$setting" ] && grep -iE "^[[:space:]]*$setting([[:space:]]|=)" <<<"$others" >/dev/null; then
+  local names="$setting"
+  if [ "$setting" = ssl_groups ]; then
+    names="ssl_groups|ssl_ecdh_curve"
+  fi
+  if [ -n "$setting" ] && grep -iE "^[[:space:]]*($names)([[:space:]]|=)" <<<"$others" >/dev/null; then
     setting=""
   fi
   line=""
