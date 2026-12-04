@@ -141,8 +141,8 @@ openssl s_client -starttls postgres -connect <host>:<port> </dev/null 2>/dev/nul
 behaviour. A value the image's OpenSSL does not accept is ignored with a
 warning, and so is one with a `?name` or `-name` entry: either can leave the
 server with no group, and then every TLS connection fails. An `ssl_groups`
-line of your own in `postgresql.conf`, or `ALTER SYSTEM SET ssl_groups`, takes
-precedence.
+line of your own in `postgresql.conf` (or `ssl_ecdh_curve`, its older name), or
+`ALTER SYSTEM SET ssl_groups`, takes precedence.
 
 PostgreSQL 17 and older cannot offer a hybrid: `ssl_ecdh_curve` takes one
 elliptic curve. They keep `prime256v1` unless `SSL_GROUPS` names one curve:

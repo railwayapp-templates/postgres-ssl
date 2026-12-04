@@ -951,6 +951,16 @@ t_ssl_hybrid_key_exchange() {
     assert_eq "$out" "1" "the image's line must be removed beside the operator's [$line]" || { ko "$t" ""; return; }
   done
 
+  # ssl_ecdh_curve is the same setting under its older name (PostgreSQL 18
+  # keeps it as an alias), so a line under that name is the operator's too.
+  docker rm -f "$name" >/dev/null
+  ssl_in_volume "$vol" "sed -i '/^[[:space:]]*ssl_groups/Id' $SSL_PGDATA/postgresql.conf && echo \"ssl_ecdh_curve = 'prime256v1'\" >> $SSL_PGDATA/postgresql.conf && chown postgres:postgres $SSL_PGDATA/postgresql.conf"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start with the operator's ssl_ecdh_curve line"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "prime256v1" "the operator's ssl_ecdh_curve line must win" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_groups_lines "$vol")
+  assert_eq "$out" "0" "the image must not add its line beside the operator's ssl_ecdh_curve" || { ko "$t" ""; return; }
+
   ok "$t"
   docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
 }
