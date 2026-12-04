@@ -84,6 +84,58 @@ jobs:
           path: failure-artifacts
           retention-days: 14
 
+  # The full suite runs on 17 only, and the hybrid post-quantum key exchange
+  # exists from PostgreSQL 18: on 17 its test checks only that nothing
+  # changes. This job runs that one test on a real 18 image.
+  e2e-pg18-key-exchange:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build test image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          file: Dockerfile.18
+          platforms: linux/amd64
+          tags: postgres-ssl-pitr:18
+          load: true
+          cache-from: type=gha,scope=pg18
+          cache-to: type=gha,scope=pg18,mode=max
+
+      - name: Run the key exchange test
+        shell: bash
+        env:
+          PG_VERSION: "18"
+        run: |
+          ./test/e2e.sh t_ssl_hybrid_key_exchange 2>&1 | tee e2e-pg18-key-exchange.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          mkdir -p failure-artifacts
+          mv e2e-pg18-key-exchange.log failure-artifacts/ 2>/dev/null || true
+          docker ps -a > failure-artifacts/docker-ps.txt 2>&1 || true
+          for c in $(docker ps -aq --filter "label=postgres-ssl-e2e=1"); do
+            name=$(docker inspect -f '{{.Name}}' "$c" | sed 's|^/||')
+            docker logs --tail 200 "$c" > "failure-artifacts/container-${name}.log" 2>&1 || true
+          done
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-logs-pg18-key-exchange
+          path: failure-artifacts
+          retention-days: 14
+
   # Major-upgrade harness (test/e2e-upgrade.sh): one cell per version pair.
   # 16→17 is the fleet's common pair; 17→18 pins the majors where initdb's
   # data-checksums default flipped (18) — every →18 upgrade would fail
