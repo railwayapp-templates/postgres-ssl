@@ -826,7 +826,7 @@ t_ssl_rsa_server_key_reissued_as_p384() {
 
 t_ssl_hybrid_key_exchange() {
   local t="${FUNCNAME[0]}" name=t-sslpq-${PG_VERSION}; local vol=${name}-vol
-  local hybrid=X25519MLKEM768 default="X25519MLKEM768/X25519:prime256v1" out
+  local hybrid=X25519MLKEM768 default="X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1" out
   new_volume "$vol"
   ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
 
@@ -840,6 +840,20 @@ t_ssl_hybrid_key_exchange() {
     assert_eq "$out" "0" "SSL_GROUPS must be ignored on PostgreSQL $PG_VERSION" || { ko "$t" ""; return; }
     out=$(ssl_group "$name")
     assert_eq "$out" "prime256v1" "PostgreSQL $PG_VERSION keeps its classical key exchange" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+    # One curve is opt-in: SSL_GROUPS=secp384r1 (CNSA 1.0) becomes
+    # ssl_ecdh_curve, and a client without P-384 is then refused.
+    ssl_boot "$name" "$vol" -e "SSL_GROUPS=secp384r1" || { ko "$t" "postgres did not start with SSL_GROUPS=secp384r1"; fail_dump "$t" "$name"; return; }
+    out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_ecdh_curve")
+    assert_eq "$out" "secp384r1" "SSL_GROUPS with one curve must set ssl_ecdh_curve" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    out=$(ssl_group "$name")
+    assert_eq "$out" "secp384r1" "a default client must get P-384" || { ko "$t" ""; return; }
+    out=$(ssl_group "$name" -groups X25519:prime256v1)
+    assert_eq "$out" "refused" "a client without P-384 is refused, which is why this is opt-in" || { ko "$t" ""; return; }
+    # Unset again: the line goes and P-256 is back.
+    ssl_boot "$name" "$vol" || { ko "$t" "postgres did not restart without SSL_GROUPS"; fail_dump "$t" "$name"; return; }
+    out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_ecdh_curve")
+    assert_eq "$out" "prime256v1" "without SSL_GROUPS the image's ssl_ecdh_curve line must go" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
     ok "$t"
     docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
     return
@@ -853,6 +867,11 @@ t_ssl_hybrid_key_exchange() {
   assert_eq "$out" "$hybrid" "a client offering only the hybrid group must connect" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
   out=$(ssl_group "$name" -groups "*X25519:$hybrid")
   assert_eq "$out" "$hybrid" "a client that supports the hybrid group must get it even when its key share is X25519" || { ko "$t" ""; return; }
+  # CNSA: the P-384 / ML-KEM-1024 hybrid, and P-384 for a classical client.
+  out=$(ssl_group "$name" -groups SecP384r1MLKEM1024)
+  assert_eq "$out" "SecP384r1MLKEM1024" "a CNSA 2.0 client must get P-384 + ML-KEM-1024" || { ko "$t" ""; return; }
+  out=$(ssl_group "$name" -groups secp384r1)
+  assert_eq "$out" "secp384r1" "a CNSA 1.0 client must get P-384" || { ko "$t" ""; return; }
   out=$(ssl_group "$name" -groups X25519)
   assert_eq "$out" "X25519" "a client without the hybrid group must keep X25519" || { ko "$t" ""; return; }
   out=$(ssl_group "$name" -groups prime256v1)

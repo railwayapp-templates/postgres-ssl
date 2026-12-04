@@ -117,17 +117,18 @@ the backup holds the data directory, not `certs/`.
 
 Traffic recorded today can be decrypted later by whoever breaks its key
 exchange, and a quantum computer breaks every classical one. On PostgreSQL 18
-and newer the image offers the hybrid group `X25519MLKEM768` first:
+and newer the image offers the hybrid groups first:
 
 ```
-ssl_groups = 'X25519MLKEM768/X25519:prime256v1'
+ssl_groups = 'X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1'
 ```
 
-- A client that supports the hybrid group gets it (libpq and other clients
+- A client that supports a hybrid group gets it (libpq and other clients
   built on OpenSSL 3.5 or newer, for instance), also when its first key share
-  is a classical one.
-- Every other client keeps `X25519` or `prime256v1`, on TLS 1.3 and TLS 1.2,
-  as before.
+  is a classical one. `SecP384r1MLKEM1024` (P-384 + ML-KEM-1024) is the pair
+  NSA's CNSA 2.0 sizes call for.
+- A classical client gets `X25519`, `secp384r1` (CNSA 1.0) or `prime256v1`,
+  whichever it offers. Nothing a client could use before is removed.
 - A database created by an older image gets the line on its next boot.
 
 Check what a connection negotiated, from a machine with OpenSSL 3.5 or newer:
@@ -141,8 +142,10 @@ behaviour. A value the image's OpenSSL does not accept is ignored with a
 warning. An `ssl_groups` line of your own in `postgresql.conf`, or
 `ALTER SYSTEM SET ssl_groups`, takes precedence.
 
-PostgreSQL 17 and older cannot do this: `ssl_ecdh_curve` takes one elliptic
-curve and nothing else. They keep `prime256v1`.
+PostgreSQL 17 and older cannot offer a hybrid: `ssl_ecdh_curve` takes one
+elliptic curve. They keep `prime256v1` unless `SSL_GROUPS` names one curve:
+`SSL_GROUPS=secp384r1` sets `ssl_ecdh_curve = 'secp384r1'` (CNSA 1.0). It is
+not the default because a client that does not offer P-384 is then refused.
 
 ### Certificate keys
 
@@ -152,6 +155,10 @@ image keeps its RSA CA, so the `root.crt` clients already hold keeps
 working; its server certificate is re-issued with a P-384 key, signed by that
 CA, on the next boot. A new CA, from a new database or one whose CA expired,
 is P-384.
+
+A TLS 1.2 client must offer P-384 among its curves to accept a P-384
+certificate. Every common driver does; one limited to P-256 on TLS 1.2 is
+refused and needs TLS 1.3 or P-384 enabled.
 
 Post-quantum signatures (ML-DSA) only matter against a quantum computer that
 exists while the connection is made, and Postgres clients do not support
