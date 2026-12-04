@@ -144,9 +144,18 @@ warning. An `ssl_groups` line of your own in `postgresql.conf`, or
 PostgreSQL 17 and older cannot do this: `ssl_ecdh_curve` takes one elliptic
 curve and nothing else. They keep `prime256v1`.
 
-The certificates stay RSA. Post-quantum signatures only matter against a
-quantum computer that exists while the connection is made, and Postgres
-clients do not support them yet.
+### Certificate keys
+
+Keys are ECDSA P-384 and signatures SHA-384, as NSA's CNSA 1.0 asks
+(RSA-2048 and SHA-256 fall short of it). A database created by an older
+image keeps its RSA CA, so the `root.crt` clients already hold keeps
+working; its server certificate is re-issued with a P-384 key, signed by that
+CA, on the next boot. A new CA, from a new database or one whose CA expired,
+is P-384.
+
+Post-quantum signatures (ML-DSA) only matter against a quantum computer that
+exists while the connection is made, and Postgres clients do not support
+them yet.
 
 ### Server log stream
 

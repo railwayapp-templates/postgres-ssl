@@ -467,6 +467,15 @@ ssl_server_sans() {
     | tail -n +2 | tr -d ' \n'
 }
 
+# ssl_key_sig <container> <file>: "<curve or rsa> <signature algorithm>".
+ssl_key_sig() {
+  docker exec "$1" openssl x509 -noout -text -in "$2" | awk '
+    /Public Key Algorithm: rsaEncryption/ { k = "rsa" }
+    /ASN1 OID:/ { k = $3 }
+    /Signature Algorithm:/ && !s { s = $3 }
+    END { print k, s }'
+}
+
 # ssl_verify_full <host> <ca pem>: a client with only the CA, verifying both
 # the chain and the hostname it dialed. Prints psql's output.
 ssl_verify_full() {
@@ -506,6 +515,12 @@ t_ssl_public_proxy_verify_full() {
   assert_contains "$out" "TLS Web Server Authentication" "the server certificate must be for server authentication" || { ko "$t" ""; return; }
   out=$(docker exec "$name" openssl verify -x509_strict -purpose sslserver -CAfile "$SSL_CERTS_DIR/root.crt" "$SSL_CERTS_DIR/server.crt" 2>&1)
   assert_contains "$out" ": OK" "the chain must pass openssl's strict server verification" || { ko "$t" ""; return; }
+
+  # CNSA 1.0: P-384 keys, SHA-384 signatures, for the CA and the server.
+  assert_eq "$(ssl_key_sig "$name" "$SSL_CERTS_DIR/root.crt")" "secp384r1 ecdsa-with-SHA384" "a new CA must be P-384 / SHA-384" || { ko "$t" ""; return; }
+  assert_eq "$(ssl_key_sig "$name" "$SSL_CERTS_DIR/server.crt")" "secp384r1 ecdsa-with-SHA384" "a new server certificate must be P-384 / SHA-384" || { ko "$t" ""; return; }
+  out=$(docker exec "$name" bash -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>&1' || true)
+  assert_contains "$out" "Peer signature type: ecdsa_secp384r1_sha384" "the server must authenticate the handshake with its P-384 key" || { ko "$t" ""; return; }
 
   # The CA reaches the client two ways, and they must agree: the fingerprint
   # in the deploy logs, and the CA the server sends in the TLS handshake.
@@ -592,6 +607,8 @@ t_ssl_legacy_certificate_resigned_under_same_ca() {
   assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "the legacy CA must be kept" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
   out=$(docker exec "$name" openssl x509 -noout -ext basicConstraints -in "$SSL_CERTS_DIR/server.crt")
   assert_contains "$out" "CA:FALSE" "the legacy CA:TRUE server certificate must be re-issued" || { ko "$t" ""; return; }
+  # The legacy CA is RSA and stays; the server key it now signs is P-384.
+  assert_eq "$(ssl_key_sig "$name" "$SSL_CERTS_DIR/server.crt")" "secp384r1 sha384WithRSAEncryption" "the re-issued server key must be P-384, signed SHA-384 by the RSA CA" || { ko "$t" ""; return; }
   out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
   assert_eq "$out" "t" "verify-full through the proxy with the legacy CA a client already holds" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
 
@@ -764,6 +781,49 @@ ssl_groups_lines() { ssl_in_volume "$1" "grep -c '^[[:space:]]*ssl_groups' $SSL_
 # PostgreSQL 18+ offers the hybrid post-quantum key exchange first and keeps
 # the classical groups for every client that lacks it; older majors, which
 # cannot take a list, are left exactly as they were.
+# Volumes from the previous release hold an RSA-2048 CA and an RSA-2048
+# server certificate that is otherwise current (CA:FALSE, every name). The
+# next boot must re-issue only the server certificate, with a P-384 key, and
+# keep the CA every client pinned.
+t_ssl_rsa_server_key_reissued_as_p384() {
+  local t="${FUNCNAME[0]}" name=t-sslp384-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker rm -f "$name" >/dev/null
+  # What the previous init-ssl.sh issued for this service.
+  ssl_in_volume "$vol" '
+    set -e; cd '"$SSL_CERTS_DIR"'; rm -f ./*
+    openssl req -new -x509 -days 3650 -nodes -text -out root.crt -keyout root.key -subj "/CN=root-ca" -addext "keyUsage = critical, keyCertSign, cRLSign" 2>/dev/null
+    chmod 600 root.key
+    openssl req -new -nodes -text -out server.csr -keyout server.key -subj "/CN=localhost" 2>/dev/null
+    chown postgres:postgres server.key; chmod 600 server.key
+    printf "[v3_req]\nauthorityKeyIdentifier = keyid, issuer\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost,DNS:'"$SSL_PRIVATE_NAME"',DNS:'"$SSL_PROXY_NAME"'\n" > v3.ext
+    openssl x509 -req -in server.csr -extfile v3.ext -extensions v3_req -text -days 820 -CA root.crt -CAkey root.key -CAcreateserial -out server.crt 2>/dev/null
+    chown postgres:postgres server.crt' || { ko "$t" "could not write the RSA certificates"; return; }
+  local ca fp out
+  ca=$(ssl_in_volume "$vol" "cat $SSL_CERTS_DIR/root.crt")
+  fp=$(ssl_in_volume "$vol" "openssl x509 -noout -fingerprint -sha256 -in $SSL_CERTS_DIR/root.crt | cut -d= -f2")
+
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start on the RSA certificates"; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "its key is not ECDSA P-384" || { ko "$t" "the boot did not say why it re-issued"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "the RSA CA clients pinned must be kept" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_key_sig "$name" "$SSL_CERTS_DIR/server.crt")" "secp384r1 sha384WithRSAEncryption" "the server key must now be P-384, signed SHA-384 by the RSA CA" || { ko "$t" ""; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full with the RSA CA a client already holds" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # Once P-384, the next boot keeps it.
+  local before after
+  before=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not restart"; fail_dump "$t" "$name"; return; }
+  after=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  assert_eq "$after" "$before" "a P-384 server certificate must be kept on the next boot" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
 t_ssl_hybrid_key_exchange() {
   local t="${FUNCNAME[0]}" name=t-sslpq-${PG_VERSION}; local vol=${name}-vol
   local hybrid=X25519MLKEM768 default="X25519MLKEM768/X25519:prime256v1" out
@@ -6019,6 +6079,7 @@ ALL_TESTS=(
   t_ssl_bad_extra_sans_never_stop_boot
   t_ssl_reinit_keeps_ca
   t_ssl_restored_database_names_public_proxy
+  t_ssl_rsa_server_key_reissued_as_p384
   t_ssl_hybrid_key_exchange
   t_log_to_stdout_moves_server_stream
   t_runtime_lock_blocks_overlapping_boot

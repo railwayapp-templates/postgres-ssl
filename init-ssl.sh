@@ -20,6 +20,11 @@
 #      for this service. A client that verifies the hostname
 #      (sslmode=verify-full) can then dial the private domain or the public
 #      TCP proxy domain.
+#
+# Keys are ECDSA P-384 and signatures SHA-384 (NSA CNSA 1.0; RSA-2048 and
+# SHA-256 fall short of it). A CA created by an earlier version of this
+# script stays RSA under rule 1; the server certificate it signs is
+# re-issued with a P-384 key on the next boot.
 
 # exit as soon as any of these commands fail, this prevents starting a database without certificates
 set -e
@@ -35,6 +40,10 @@ SSL_ROOT_KEY="$SSL_DIR/root.key"
 SSL_ROOT_CRT="$SSL_DIR/root.crt"
 
 SSL_V3_EXT="$SSL_DIR/v3.ext"
+
+# Every key this script creates, and the digest every signature uses.
+SSL_NEWKEY=(-newkey ec -pkeyopt ec_paramgen_curve:secp384r1)
+SSL_DIGEST=-sha384
 
 POSTGRES_CONF_FILE="$PGDATA/postgresql.conf"
 
@@ -169,7 +178,7 @@ generate_ca() {
   # Generate self-signed 509v3 certificates
   # ref: https://www.postgresql.org/docs/16/ssl-tcp.html#SSL-CERTIFICATE-CREATION
   rm -f "$SSL_ROOT_CRT" "$SSL_ROOT_KEY"
-  openssl req -new -x509 -days "$SSL_CA_DAYS_VALUE" -nodes -text -out "$SSL_ROOT_CRT" -keyout "$SSL_ROOT_KEY" -subj "/CN=root-ca" \
+  openssl req -new -x509 "${SSL_NEWKEY[@]}" "$SSL_DIGEST" -days "$SSL_CA_DAYS_VALUE" -nodes -text -out "$SSL_ROOT_CRT" -keyout "$SSL_ROOT_KEY" -subj "/CN=root-ca" \
     -addext "keyUsage = critical, keyCertSign, cRLSign"
   chmod 600 "$SSL_ROOT_KEY"
   chmod 644 "$SSL_ROOT_CRT"
@@ -201,6 +210,14 @@ server_cert_problem() {
   if openssl x509 -noout -ext basicConstraints -in "$SSL_SERVER_CRT" 2>/dev/null | grep -q "CA:TRUE"; then
     echo "it is marked as a CA, which strict clients refuse in a server certificate"; return 0
   fi
+  # Certificates issued by earlier versions of this script have an RSA-2048
+  # key. Re-issuing under the same CA keeps every client that pins root.crt.
+  local text
+  text=$(openssl x509 -noout -text -in "$SSL_SERVER_CRT" 2>/dev/null) || true
+  case "$text" in
+    *"ASN1 OID: secp384r1"*) ;;
+    *) echo "its key is not ECDSA P-384"; return 0 ;;
+  esac
   local have
   have=$(cert_sans "$SSL_SERVER_CRT")
   if [ "$have" != "$SSL_WANTED_SANS" ]; then
@@ -215,7 +232,7 @@ sign_server_cert() {
 [v3_req]
 authorityKeyIdentifier = keyid, issuer
 basicConstraints = critical, CA:FALSE
-keyUsage = critical, digitalSignature, keyEncipherment
+keyUsage = critical, digitalSignature
 extendedKeyUsage = serverAuth
 subjectAltName = ${sans}
 EOF
@@ -226,7 +243,7 @@ EOF
   # makes openssl fail and, under set -e, kills the whole boot. A fresh random
   # serial is always correct for a certificate that is being re-signed.
   rm -f "$SSL_DIR/root.srl"
-  ca_openssl x509 -req -in "$SSL_SERVER_CSR" -extfile "$SSL_V3_EXT" -extensions v3_req -text \
+  ca_openssl x509 -req "$SSL_DIGEST" -in "$SSL_SERVER_CSR" -extfile "$SSL_V3_EXT" -extensions v3_req -text \
     -days "$SSL_CERT_DAYS_VALUE" -CA "$SSL_ROOT_CRT" -CAkey "$SSL_ROOT_KEY" -CAcreateserial \
     -out "$SSL_SERVER_CRT.new"
 }
@@ -236,7 +253,7 @@ issue_server_cert() {
   # place only once the certificate is signed: a boot killed mid-way leaves
   # the previous pair intact, or a pair server_cert_problem rejects.
   rm -f "$SSL_SERVER_KEY.new" "$SSL_SERVER_CRT.new" "$SSL_SERVER_CSR"
-  openssl req -new -nodes -text -out "$SSL_SERVER_CSR" -keyout "$SSL_SERVER_KEY.new" -subj "/CN=localhost"
+  openssl req -new "${SSL_NEWKEY[@]}" "$SSL_DIGEST" -nodes -text -out "$SSL_SERVER_CSR" -keyout "$SSL_SERVER_KEY.new" -subj "/CN=localhost"
   chmod 600 "$SSL_SERVER_KEY.new"
 
   if ! sign_server_cert "$SSL_WANTED_SANS"; then
