@@ -370,6 +370,18 @@ ssl_groups_accepted() {
   return 0
 }
 
+# Is this a curve PostgreSQL 17 and older can take as ssl_ecdh_curve? They
+# look the name up as an OpenSSL object short name and build an EC key from
+# it, and refuse to START on anything else. A TLS group that is not an
+# elliptic curve (X25519, X25519MLKEM768, ffdhe2048) fails there, and so does
+# another spelling of one (P-384, SECP384R1), although s_client -groups takes
+# them all. "ecparam -list_curves" prints exactly the names that pass.
+ssl_curve_accepted() {
+  ssl_groups_accepted "$1" || return 1
+  openssl ecparam -list_curves 2>/dev/null \
+    | awk -F: -v name="$1" '{ gsub(/[[:space:]]/, "", $1); if ($1 == name) found = 1 } END { exit !found }'
+}
+
 # "<setting> <value>" for postgresql.conf; empty for "leave it alone".
 ssl_groups_wanted() {
   local major
@@ -384,10 +396,10 @@ ssl_groups_wanted() {
         echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': PostgreSQL $major takes one curve (ssl_ecdh_curve)" >&2
         return 0 ;;
     esac
-    if ssl_groups_accepted "$SSL_GROUPS"; then
+    if ssl_curve_accepted "$SSL_GROUPS"; then
       echo "ssl_ecdh_curve $SSL_GROUPS"
     else
-      echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': this OpenSSL does not accept it as a curve (a bad value must never stop the database)" >&2
+      echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': not an elliptic curve PostgreSQL $major can take as ssl_ecdh_curve, such as secp384r1 (a bad value must never stop the database)" >&2
     fi
     return 0
   fi
