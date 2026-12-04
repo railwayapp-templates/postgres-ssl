@@ -776,7 +776,7 @@ ssl_group() {
     echo refused
   fi
 }
-ssl_groups_lines() { ssl_in_volume "$1" "grep -c '^[[:space:]]*ssl_groups' $SSL_PGDATA/postgresql.conf || true"; }
+ssl_groups_lines() { ssl_in_volume "$1" "grep -ci '^[[:space:]]*ssl_groups' $SSL_PGDATA/postgresql.conf || true"; }
 
 # PostgreSQL 18+ offers the hybrid post-quantum key exchange first and keeps
 # the classical groups for every client that lacks it; older majors, which
@@ -912,14 +912,33 @@ t_ssl_hybrid_key_exchange() {
   out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
   assert_eq "$out" "$default" "a bad SSL_GROUPS must fall back to the default" || { ko "$t" ""; return; }
 
+  # OpenSSL takes "?name" (skip if unknown) and "-name" (remove), and either
+  # can leave no group: Postgres would start and fail every handshake. Both
+  # are dropped like a bad value.
+  local bad
+  for bad in "?NOPE768" "X25519:-X25519"; do
+    ssl_boot "$name" "$vol" -e "SSL_GROUPS=$bad" || { ko "$t" "SSL_GROUPS=$bad stopped the boot"; fail_dump "$t" "$name"; return; }
+    logs_have "$name" -F "ignoring SSL_GROUPS='$bad'" || { ko "$t" "no warning for SSL_GROUPS=$bad"; fail_dump "$t" "$name"; return; }
+    out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+    assert_eq "$out" "$default" "SSL_GROUPS=$bad must fall back to the default" || { ko "$t" ""; return; }
+    out=$(ssl_group "$name")
+    assert_eq "$out" "$hybrid" "with SSL_GROUPS=$bad a client must still connect" || { ko "$t" ""; return; }
+  done
+
   # An ssl_groups line of the operator's own is theirs: ours goes away.
-  docker rm -f "$name" >/dev/null
-  ssl_in_volume "$vol" "echo \"ssl_groups = 'prime256v1'\" >> $SSL_PGDATA/postgresql.conf"
-  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start with the operator's line"; fail_dump "$t" "$name"; return; }
-  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
-  assert_eq "$out" "prime256v1" "the operator's ssl_groups line must win" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
-  out=$(ssl_groups_lines "$vol")
-  assert_eq "$out" "1" "the image's line must be removed beside the operator's" || { ko "$t" ""; return; }
+  # Postgres reads the "=" as optional and the name in any case, so every
+  # spelling counts. Each round replaces the previous operator line (the
+  # first round also finds the image's line, which must go).
+  local line
+  for line in "ssl_groups 'prime256v1'" "SSL_Groups='prime256v1'" "ssl_groups = 'prime256v1'"; do
+    docker rm -f "$name" >/dev/null
+    ssl_in_volume "$vol" "sed -i '/set by init-ssl.sh/!{/^[[:space:]]*ssl_groups/Id;}' $SSL_PGDATA/postgresql.conf && echo \"$line\" >> $SSL_PGDATA/postgresql.conf && chown postgres:postgres $SSL_PGDATA/postgresql.conf"
+    ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start with the operator's line [$line]"; fail_dump "$t" "$name"; return; }
+    out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+    assert_eq "$out" "prime256v1" "the operator's line [$line] must win" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    out=$(ssl_groups_lines "$vol")
+    assert_eq "$out" "1" "the image's line must be removed beside the operator's [$line]" || { ko "$t" ""; return; }
+  done
 
   ok "$t"
   docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null

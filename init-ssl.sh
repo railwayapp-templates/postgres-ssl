@@ -350,10 +350,18 @@ SSL_GROUPS_MARK="# set by init-ssl.sh"
 # OpenSSL rejects, so nothing is written without asking first. s_client hands
 # -groups to the same parser Postgres hands ssl_groups to, and reports a bad
 # list before it dials anything (the socket path does not exist).
+#
+# Two forms OpenSSL accepts are refused here: "?name" (skip a group this
+# OpenSSL lacks) and "-name" (remove a group). Either can leave the server
+# with no group at all, and Postgres then starts and fails every TLS
+# handshake.
 ssl_groups_accepted() {
   local out
   case "$1" in
-    ""|*[!A-Za-z0-9_:/?*.-]*) return 1 ;;
+    ""|*[!A-Za-z0-9_:/*.-]*) return 1 ;;
+  esac
+  case ":${1//\*/}" in
+    *[:/]-*) return 1 ;;
   esac
   out=$(openssl s_client -groups "$1" -unix /nonexistent </dev/null 2>&1) || true
   case "$out" in
@@ -388,7 +396,7 @@ ssl_groups_wanted() {
       echo "ssl_groups $SSL_GROUPS"
       return 0
     fi
-    echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': this OpenSSL does not accept it as a group list; using the default (a bad value must never stop the database)" >&2
+    echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': not a group list this image can use (unknown to its OpenSSL, or a ?name or -name entry that could leave no group); using the default (a bad value must never stop the database)" >&2
   fi
   if ssl_groups_accepted "$SSL_GROUPS_DEFAULT"; then
     echo "ssl_groups $SSL_GROUPS_DEFAULT"
@@ -404,9 +412,10 @@ apply_ssl_groups() {
   wanted="${wanted#* }"
   managed=$(grep -F "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
   # A line for the same setting that is not ours is the operator's decision.
+  # Postgres reads parameter names in any case and the "=" as optional.
   # (No pipe into grep -q: see preload_has in wrapper.sh.)
   others=$(grep -vF "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
-  if [ -n "$setting" ] && grep -E "^[[:space:]]*$setting[[:space:]]*=" <<<"$others" >/dev/null; then
+  if [ -n "$setting" ] && grep -iE "^[[:space:]]*$setting([[:space:]]|=)" <<<"$others" >/dev/null; then
     setting=""
   fi
   line=""
