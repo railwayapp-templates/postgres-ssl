@@ -324,17 +324,26 @@ echo "init-ssl: CA certificate $SSL_ROOT_CRT sha256 fingerprint ${SSL_CA_FINGERP
 # Traffic recorded today can be decrypted later by whoever breaks the key
 # exchange, and a quantum computer breaks every classical one. PostgreSQL 18
 # takes a list of groups (ssl_groups) and the image's OpenSSL has the hybrid
-# X25519MLKEM768, so offer it first: a client that knows it gets it (the "/"
+# hybrids, so offer them first: a client that knows one gets it (the "/"
 # makes the server ask for it even when the client's first key share is a
-# classical one), and every other client keeps X25519 or P-256 as before.
+# classical one), and every other client keeps a classical group.
+#   X25519MLKEM768      - what OpenSSL 3.5, Go, Chrome and Firefox offer.
+#   SecP384r1MLKEM1024  - P-384 + ML-KEM-1024, the CNSA 2.0 sizes (NSA,
+#                         "Immediate Actions to Push Toward Post-Quantum").
+#   secp384r1           - CNSA 1.0, for a classical client that offers it.
+# X25519 and P-256 stay last: refusing them would refuse clients.
 #
-# PostgreSQL 17 and older cannot do this: ssl_ecdh_curve takes one named
-# elliptic curve and refuses anything else, so nothing is written for them.
+# PostgreSQL 17 and older cannot offer a hybrid: ssl_ecdh_curve takes one
+# named elliptic curve. They keep P-256 unless SSL_GROUPS names a single
+# curve (SSL_GROUPS=secp384r1 for CNSA 1.0), which then becomes
+# ssl_ecdh_curve. That is opt-in because one curve refuses every client
+# that does not offer it.
 #
 # SSL_GROUPS replaces the list (SSL_GROUPS=X25519:prime256v1 is the old
-# behaviour). The line is rewritten on every boot to match; an ssl_groups
-# line of the operator's own in postgresql.conf, or ALTER SYSTEM, wins.
-SSL_GROUPS_DEFAULT="X25519MLKEM768/X25519:prime256v1"
+# behaviour). The line is rewritten on every boot to match; a line of the
+# operator's own for the same setting in postgresql.conf, or ALTER SYSTEM,
+# wins.
+SSL_GROUPS_DEFAULT="X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1"
 SSL_GROUPS_MARK="# set by init-ssl.sh"
 
 # Would this OpenSSL accept the list? Postgres refuses to START on a list its
@@ -353,41 +362,56 @@ ssl_groups_accepted() {
   return 0
 }
 
-# The list postgresql.conf should carry; empty for "leave ssl_groups alone".
+# "<setting> <value>" for postgresql.conf; empty for "leave it alone".
 ssl_groups_wanted() {
   local major
   major=$(cat "$PGDATA/PG_VERSION" 2>/dev/null) || return 0
   case "$major" in
     ""|*[!0-9]*) return 0 ;;
   esac
-  [ "$major" -ge 18 ] || return 0
+  if [ "$major" -lt 18 ]; then
+    [ -n "${SSL_GROUPS:-}" ] || return 0
+    case "$SSL_GROUPS" in
+      *[:/,]*)
+        echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': PostgreSQL $major takes one curve (ssl_ecdh_curve)" >&2
+        return 0 ;;
+    esac
+    if ssl_groups_accepted "$SSL_GROUPS"; then
+      echo "ssl_ecdh_curve $SSL_GROUPS"
+    else
+      echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': this OpenSSL does not accept it as a curve (a bad value must never stop the database)" >&2
+    fi
+    return 0
+  fi
   if [ -n "${SSL_GROUPS:-}" ]; then
     if ssl_groups_accepted "$SSL_GROUPS"; then
-      echo "$SSL_GROUPS"
+      echo "ssl_groups $SSL_GROUPS"
       return 0
     fi
     echo "init-ssl: ignoring SSL_GROUPS='$SSL_GROUPS': this OpenSSL does not accept it as a group list; using the default (a bad value must never stop the database)" >&2
   fi
   if ssl_groups_accepted "$SSL_GROUPS_DEFAULT"; then
-    echo "$SSL_GROUPS_DEFAULT"
+    echo "ssl_groups $SSL_GROUPS_DEFAULT"
   fi
   return 0
 }
 
 apply_ssl_groups() {
   [ -f "$POSTGRES_CONF_FILE" ] || return 0
-  local wanted line managed others tmp
+  local wanted setting line managed others tmp
   wanted=$(ssl_groups_wanted)
+  setting="${wanted%% *}"
+  wanted="${wanted#* }"
   managed=$(grep -F "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
-  # An ssl_groups line that is not ours is the operator's decision.
+  # A line for the same setting that is not ours is the operator's decision.
   # (No pipe into grep -q: see preload_has in wrapper.sh.)
   others=$(grep -vF "$SSL_GROUPS_MARK" "$POSTGRES_CONF_FILE" 2>/dev/null || true)
-  if grep -E "^[[:space:]]*ssl_groups[[:space:]]*=" <<<"$others" >/dev/null; then
-    wanted=""
+  if [ -n "$setting" ] && grep -E "^[[:space:]]*$setting[[:space:]]*=" <<<"$others" >/dev/null; then
+    setting=""
   fi
   line=""
-  if [ -n "$wanted" ]; then
-    line="ssl_groups = '$wanted' $SSL_GROUPS_MARK"
+  if [ -n "$setting" ]; then
+    line="$setting = '$wanted' $SSL_GROUPS_MARK"
   fi
   [ "$managed" = "$line" ] && return 0
 
@@ -413,9 +437,9 @@ apply_ssl_groups() {
   # Same torn-tail-on-snapshot hazard as the ssl block below.
   sync "$POSTGRES_CONF_FILE"
   if [ -n "$line" ]; then
-    echo "init-ssl: TLS key exchange groups in postgresql.conf: $wanted"
+    echo "init-ssl: TLS key exchange in postgresql.conf: $setting = '$wanted'"
   else
-    echo "init-ssl: removed the image's ssl_groups line from postgresql.conf"
+    echo "init-ssl: removed the image's TLS key exchange line from postgresql.conf"
   fi
 }
 
