@@ -302,6 +302,8 @@ seed_from_cluster() {
   psql_must seed-pg "CREATE INDEX upgrade_canary_body_idx ON upgrade_canary (body)" || return 1
   psql_must seed-pg "CREATE EXTENSION IF NOT EXISTS vector" || return 1
   psql_must seed-pg "CREATE TABLE embeddings (id int, v vector(3)); INSERT INTO embeddings VALUES (1, '[1,2,3]')" || return 1
+  psql_must seed-pg "CREATE EXTENSION IF NOT EXISTS postgis" || return 1
+  psql_must seed-pg "CREATE TABLE places (id int, geom geometry(Point, 4326)); INSERT INTO places VALUES (1, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326)); CREATE INDEX places_geom_idx ON places USING gist (geom)" || return 1
   if [ -n "$extra_sql" ]; then
     psql_must seed-pg "$extra_sql" || return 1
   fi
@@ -578,6 +580,7 @@ t_upgrade_happy_path() {
   assert_contains "$(psql_in happy-pg "SELECT body FROM upgrade_canary WHERE body = 'row-500'")" "row-500" "index-reachable row" || return 1
   assert_eq "$(psql_in happy-pg 'SELECT count(*) FROM embeddings')" "1" "pgvector rows survived" || return 1
   assert_contains "$(psql_in happy-pg "SELECT v <-> '[1,2,3]' FROM embeddings LIMIT 1")" "0" "pgvector operator works on TO major" || return 1
+  assert_eq "$(psql_in happy-pg "SELECT id FROM places WHERE ST_DWithin(geom, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326), 0.01)")" "1" "PostGIS query works on TO major" || return 1
   assert_contains "$(psql_in happy-pg 'SHOW server_version')" "$TO_VERSION." "server is TO major" || return 1
   # The upgrade promotes a freshly initdb'd data directory, so its
   # postgresql.conf starts without the image's TLS key exchange line. A
@@ -616,6 +619,7 @@ t_manifest_mode() {
   assert_eq "$JOB_RC" 0 "manifest exit code" || return 1
   assert_contains "$JOB_OUT" '"vector"' "pgvector present in manifest" || return 1
   assert_contains "$JOB_OUT" '"pgaudit"' "pgaudit present in manifest" || return 1
+  assert_contains "$JOB_OUT" '"postgis"' "PostGIS present in manifest" || return 1
   assert_contains "$JOB_OUT" '"pg_stat_statements"' "contrib extension present" || return 1
 }
 

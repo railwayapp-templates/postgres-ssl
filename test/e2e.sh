@@ -1719,6 +1719,36 @@ t_pgaudit_preloaded_by_image() {
   docker volume rm "$vol" >/dev/null
 }
 
+# PostGIS ships in the image like pgvector: no preload, a CREATE EXTENSION
+# away on a fresh volume. ST_Transform needs PROJ's data files, which only a
+# full dependency install brings, so it proves more than the .so resolving.
+t_postgis_create_extension() {
+  local t=t_postgis_create_extension
+  local name=t-postgis-${PG_VERSION}
+  local vol=${name}-vol
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -v "$vol:/var/lib/postgresql/data"
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE EXTENSION postgis" \
+    -c "CREATE TABLE places (id int, geom geometry(Point, 4326))" \
+    -c "INSERT INTO places VALUES (1, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326))" \
+    -c "CREATE INDEX places_geom_idx ON places USING gist (geom)" >/dev/null \
+    || { ko "$t" "CREATE EXTENSION postgis / geometry table failed"; fail_dump "$t" "$name"; return; }
+
+  local hit x
+  hit=$(docker exec "$name" psql -U postgres -Atq -c "SET enable_seqscan = off" -c "SELECT id FROM places WHERE ST_DWithin(geom, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326), 0.01)")
+  assert_eq "$hit" "1" "GiST-indexed ST_DWithin finds the point" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  x=$(docker exec "$name" psql -U postgres -At -c "SELECT round(ST_X(ST_Transform(geom, 3857))) FROM places")
+  assert_eq "$x" "-5190828" "ST_Transform reaches PROJ's data" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_s3_unreachable_pg_stays_up() {
   local name=t-s3down-${PG_VERSION}
   local vol=${name}-vol
@@ -6143,6 +6173,7 @@ ALL_TESTS=(
   t_archiving_boot_survives_pghostaddr
   t_alter_system_survives_restart
   t_pgaudit_preloaded_by_image
+  t_postgis_create_extension
   t_s3_unreachable_pg_stays_up
   t_queue_max_5gib_trips
   t_wrapper_drop_on_bad_creds

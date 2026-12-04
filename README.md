@@ -213,11 +213,18 @@ docker run ghcr.io/railwayapp-templates/postgres-ssl:17.6
 ### Extensions
 
 Besides Postgres's own contrib modules, the image ships
-[pgvector](https://github.com/pgvector/pgvector) and
+[pgvector](https://github.com/pgvector/pgvector),
+[PostGIS](https://postgis.net) and
 [pgaudit](https://github.com/pgaudit/pgaudit) (PGDG's
-`postgresql-<major>-pgvector` and `postgresql-<major>-pgaudit`). Both are a
-`CREATE EXTENSION` away (`vector`, `pgaudit`), from psql or the dashboard's
-Extensions card.
+`postgresql-<major>-pgvector`, `postgresql-<major>-postgis-3` and
+`postgresql-<major>-pgaudit`). Each is a `CREATE EXTENSION` away (`vector`,
+`postgis`, `pgaudit`), from psql or the dashboard's Extensions card.
+
+pgvector is pinned at its 0.8 minor and PostGIS at 3.7 (3.6 on Postgres 13,
+which PostGIS 3.7 no longer supports); patch releases float. The major
+upgrade job carries PostGIS for both majors, so a 13 to 14 upgrade moves a
+3.6 catalog under the 3.7 library; run `ALTER EXTENSION postgis UPDATE`
+afterwards.
 
 Each image carries the newest build of both packages that its Postgres minor
 accepts (`apt-newest-installable.sh`, run by the image build). PGDG makes an
