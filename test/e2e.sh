@@ -854,6 +854,17 @@ t_ssl_hybrid_key_exchange() {
     ssl_boot "$name" "$vol" || { ko "$t" "postgres did not restart without SSL_GROUPS"; fail_dump "$t" "$name"; return; }
     out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_ecdh_curve")
     assert_eq "$out" "prime256v1" "without SSL_GROUPS the image's ssl_ecdh_curve line must go" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+    # ssl_ecdh_curve takes an elliptic curve by its OpenSSL short name, and
+    # Postgres refuses to start on anything else. A TLS group that is not
+    # one, or another spelling of one, is dropped with a warning.
+    local bad
+    for bad in X25519 X25519MLKEM768 P-384; do
+      ssl_boot "$name" "$vol" -e "SSL_GROUPS=$bad" || { ko "$t" "SSL_GROUPS=$bad stopped PostgreSQL $PG_VERSION"; fail_dump "$t" "$name"; return; }
+      logs_have "$name" -F "ignoring SSL_GROUPS='$bad'" || { ko "$t" "no warning for SSL_GROUPS=$bad"; fail_dump "$t" "$name"; return; }
+      out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_ecdh_curve")
+      assert_eq "$out" "prime256v1" "SSL_GROUPS=$bad must leave ssl_ecdh_curve alone" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    done
     ok "$t"
     docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
     return
