@@ -2732,7 +2732,7 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
     -c "ALTER SYSTEM SET checkpoint_timeout = '20min';" \
     -c "SELECT pg_reload_conf();" >/dev/null
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    grep -q "stanza-create completed" <<<"$(docker logs "$name" 2>&1)" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
@@ -2741,7 +2741,7 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
     fail_dump "$t" "$name"
     return
   fi
-  if ! docker logs "$name" 2>&1 | grep -qF "$line"; then
+  if ! grep -qF "$line" <<<"$(docker logs "$name" 2>&1)"; then
     ko "$t" "watcher did not switch to --start-fast for checkpoint_timeout=20min"
     fail_dump "$t" "$name"
     return
@@ -2758,7 +2758,7 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
     -c "ALTER SYSTEM SET checkpoint_timeout = '20min';" \
     -c "SELECT pg_reload_conf();" >/dev/null
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    grep -q "stanza-create completed" <<<"$(docker logs "$name" 2>&1)" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
@@ -2767,7 +2767,7 @@ t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
     fail_dump "$t" "$name"
     return
   fi
-  if docker logs "$name" 2>&1 | grep -qF "backup start: a spread checkpoint"; then
+  if grep -qF "backup start: a spread checkpoint" <<<"$(docker logs "$name" 2>&1)"; then
     ko "$t" "watcher overrode an explicit PGBACKREST_START_FAST"
     fail_dump "$t" "$name"
     return
