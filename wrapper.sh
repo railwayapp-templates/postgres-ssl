@@ -72,8 +72,8 @@ if command -v flock >/dev/null 2>&1 && [ -d "$EXPECTED_VOLUME_MOUNT_PATH" ] \
   # permanent either way.
   if { exec 8>>"$UPGRADE_LOCK_FILE"; } 2>/dev/null; then
     if ! flock -n -s 8; then
-      echo "A major version upgrade job is currently running against this volume."
-      echo "The database must not start until it finishes; retry the deploy once the upgrade completes."
+      echo "A major version upgrade job is currently running against this volume." >&2
+      echo "The database must not start until it finishes; retry the deploy once the upgrade completes." >&2
       exit 1
     fi
     # Self-describing, written once while the lock is held: bare lock files
@@ -83,7 +83,7 @@ if command -v flock >/dev/null 2>&1 && [ -d "$EXPECTED_VOLUME_MOUNT_PATH" ] \
       "Created on every boot; its presence is not a record of any upgrade or other event." \
       >>"$UPGRADE_LOCK_FILE" 2>/dev/null || true
   else
-    echo "wrapper: could not open $UPGRADE_LOCK_FILE; continuing without the upgrade lock" >&2
+    echo "wrapper: could not open $UPGRADE_LOCK_FILE; continuing without the upgrade lock"
   fi
   # Transition: builds from before the rename rendezvous on the legacy path,
   # so contend there too whenever the file exists — an upgrade job from an
@@ -100,8 +100,8 @@ if command -v flock >/dev/null 2>&1 && [ -d "$EXPECTED_VOLUME_MOUNT_PATH" ] \
   if [ -f "$LEGACY_UPGRADE_LOCK_FILE" ]; then
     if { exec 7>>"$LEGACY_UPGRADE_LOCK_FILE"; } 2>/dev/null; then
       if ! flock -n -s 7; then
-        echo "A major version upgrade job is currently running against this volume."
-        echo "The database must not start until it finishes; retry the deploy once the upgrade completes."
+        echo "A major version upgrade job is currently running against this volume." >&2
+        echo "The database must not start until it finishes; retry the deploy once the upgrade completes." >&2
         exit 1
       fi
       [ -s "$LEGACY_UPGRADE_LOCK_FILE" ] || printf '%s\n' \
@@ -109,7 +109,7 @@ if command -v flock >/dev/null 2>&1 && [ -d "$EXPECTED_VOLUME_MOUNT_PATH" ] \
         "file on EVERY boot; its presence is not evidence that a major version upgrade ran." \
         >>"$LEGACY_UPGRADE_LOCK_FILE" 2>/dev/null || true
     else
-      echo "wrapper: could not open $LEGACY_UPGRADE_LOCK_FILE; continuing without the legacy upgrade lock" >&2
+      echo "wrapper: could not open $LEGACY_UPGRADE_LOCK_FILE; continuing without the legacy upgrade lock"
     fi
   fi
 fi
@@ -158,13 +158,13 @@ if command -v flock >/dev/null 2>&1 && [ -d "$EXPECTED_VOLUME_MOUNT_PATH" ] \
     if ! flock -n -x 9; then
       echo "wrapper: another postgres container still holds this volume (overlapping deploy); waiting up to ${RUNTIME_LOCK_WAIT_SECONDS}s for it to shut down"
       if ! flock -w "$RUNTIME_LOCK_WAIT_SECONDS" -x 9; then
-        echo "wrapper: previous container did not release the volume within ${RUNTIME_LOCK_WAIT_SECONDS}s; refusing to start postgres on a volume another postmaster may still be using"
+        echo "wrapper: previous container did not release the volume within ${RUNTIME_LOCK_WAIT_SECONDS}s; refusing to start postgres on a volume another postmaster may still be using" >&2
         exit 1
       fi
       echo "wrapper: previous container released the volume; continuing boot"
     fi
   else
-    echo "wrapper: could not open $RUNTIME_LOCK_FILE; continuing without the runtime lock" >&2
+    echo "wrapper: could not open $RUNTIME_LOCK_FILE; continuing without the runtime lock"
   fi
 fi
 
@@ -188,8 +188,8 @@ if [ -f "$UPGRADE_MARKER_FILE" ]; then
   # below instead of tripping set -e with no message.
   MARKER_PHASE=$(jq -r '.phase // empty' "$UPGRADE_MARKER_FILE" 2>/dev/null || true)
   if [ "$MARKER_PHASE" != "completed" ]; then
-    echo "A major version upgrade is in progress on this volume (marker phase: ${MARKER_PHASE:-unreadable})."
-    echo "The database must not start until the upgrade workflow finishes or rolls back."
+    echo "A major version upgrade is in progress on this volume (marker phase: ${MARKER_PHASE:-unreadable})." >&2
+    echo "The database must not start until the upgrade finishes or rolls back." >&2
     exit 1
   fi
 fi
@@ -205,9 +205,9 @@ fi
 # without this check postgres would fail deep in startup with a bare "could
 # not open file "global/pg_control"" instead of naming the actual cause.
 if [ -f "$PGDATA/global/pg_control.old" ] && [ ! -f "$PGDATA/global/pg_control" ]; then
-  echo "This looks like an interrupted major version upgrade: pg_control is disabled (renamed to pg_control.old),"
-  echo "the shape pg_upgrade leaves if it crashes mid-link. A database major-version-upgrade job resolves this"
-  echo "volume; starting postgres against it directly will fail."
+  echo "This looks like an interrupted major version upgrade: pg_control is disabled (renamed to pg_control.old)," >&2
+  echo "the shape pg_upgrade leaves if it crashes mid-link. Run the major version upgrade again from the service's" >&2
+  echo "settings to finish it; starting postgres against this volume directly will fail." >&2
   exit 1
 fi
 
@@ -221,11 +221,11 @@ fi
 # what's actually a split, unfinished upgrade sitting in those siblings.
 if [ ! -f "$PGDATA/PG_VERSION" ] \
   && { compgen -G "${PGDATA}.upgrade-*" >/dev/null 2>&1 || compgen -G "${PGDATA}.old-*" >/dev/null 2>&1; }; then
-  echo "PGDATA is empty or missing, but upgrade-job sibling directories exist next to it"
-  echo "(${PGDATA}.upgrade-* / ${PGDATA}.old-*) — this looks like an interrupted major version"
-  echo "upgrade caught mid-swap, not a fresh volume. A database major-version-upgrade job"
-  echo "resolves this volume; starting postgres against it directly would initdb a new, empty"
-  echo "cluster over real data sitting in those siblings."
+  echo "PGDATA is empty or missing, but upgrade-job sibling directories exist next to it" >&2
+  echo "(${PGDATA}.upgrade-* / ${PGDATA}.old-*) — this looks like an interrupted major version" >&2
+  echo "upgrade caught mid-swap, not a fresh volume. Run the major version upgrade again from the" >&2
+  echo "service's settings to finish it; starting postgres against this volume directly would initdb" >&2
+  echo "a new, empty cluster over real data sitting in those siblings." >&2
   exit 1
 fi
 
@@ -260,9 +260,9 @@ IMAGE_MAJOR=$(detect_image_major)
 if [ -f "$PGDATA/PG_VERSION" ]; then
   DATA_MAJOR=$(cat "$PGDATA/PG_VERSION")
   if [ -n "$IMAGE_MAJOR" ] && [ "$DATA_MAJOR" != "$IMAGE_MAJOR" ]; then
-    echo "This image runs PostgreSQL $IMAGE_MAJOR but the data directory holds major version $DATA_MAJOR."
-    echo "Changing the image tag does not upgrade the data files. Set the image back to postgres $DATA_MAJOR,"
-    echo "or run a major version upgrade from the service's settings."
+    echo "This image runs PostgreSQL $IMAGE_MAJOR but the data directory holds major version $DATA_MAJOR." >&2
+    echo "Changing the image tag does not upgrade the data files. Set the image back to postgres $DATA_MAJOR," >&2
+    echo "or run a major version upgrade from the service's settings." >&2
     exit 1
   fi
 fi
@@ -305,17 +305,16 @@ if [ -f "$PGDATA/postmaster.pid" ]; then
   rm -f "$PGDATA/postmaster.pid" 2>/dev/null || true
 fi
 
-# Regenerate if the certificate is not a x509v3 certificate
-if [ -f "$SSL_DIR/server.crt" ] && ! openssl x509 -noout -text -in "$SSL_DIR/server.crt" | grep -q "DNS:localhost"; then
-  echo "Did not find a x509v3 certificate, regenerating certificates..."
-  bash "$INIT_SSL_SCRIPT"
-fi
-
-# Regenerate if the certificate has expired or will expire
-# 2592000 seconds = 30 days
-if [ -f "$SSL_DIR/server.crt" ] && ! openssl x509 -checkend 2592000 -noout -in "$SSL_DIR/server.crt"; then
-  echo "Certificate has or will expire soon, regenerating certificates..."
-  bash "$INIT_SSL_SCRIPT"
+# Keep the certificates right for THIS boot. init-ssl.sh decides what, if
+# anything, has to be issued again: a server certificate that is about to
+# expire, is not x509v3, or does not name every hostname this service is
+# reached by today (the private domain, and the public TCP proxy domain,
+# which only exists once a proxy is attached and can change afterwards). All
+# of those re-sign with the CA already on the volume; the CA itself is only
+# replaced when it is missing, damaged or about to expire, because clients
+# pin it. Certificates only: postgresql.conf is handled just below.
+if [ -f "$SSL_DIR/server.crt" ]; then
+  INIT_SSL_CERTS_ONLY=1 bash "$INIT_SSL_SCRIPT"
 fi
 
 # Generate a certificate if the database was initialized but is missing a certificate
@@ -385,41 +384,109 @@ EOF
   sync "$PG_HBA_FILE"
 fi
 
-# Adds pg_stat_statements to shared_preload_libraries in a config file
-# Usage: add_pg_stat_statements <config_file>
-add_pg_stat_statements() {
-  local config_file="$1"
-  local current_libs
-  # Extract value - handles quoted ('val', "val") and unquoted (val) formats
-  current_libs=$(grep -E "^[[:space:]]*shared_preload_libraries" "$config_file" 2>/dev/null | tail -1 | sed "s/.*=[[:space:]]*//; s/^['\"]//; s/['\"].*$//; s/[[:space:]]*$//")
-  if [ -n "$current_libs" ]; then
-    echo "shared_preload_libraries = '${current_libs},pg_stat_statements'" >> "$config_file"
-  else
-    echo "shared_preload_libraries = 'pg_stat_statements'" >> "$config_file"
-  fi
+# The libraries the image itself preloads, on every volume, at every boot:
+# pg_stat_statements because the dashboard's Stats tab reads its view, and
+# pgaudit because it refuses to load any other way (its _PG_init errors
+# outside shared_preload_libraries, so CREATE EXTENSION pgaudit — the
+# dashboard's Install button — only works when it is already here) while
+# costing nothing until pgaudit.log is set. init-ssl.sh writes both at
+# initdb; ensure_image_preload_libraries below adds whichever is missing
+# to a volume initialized before it was (and to an operator's own
+# ALTER SYSTEM list, which overrides postgresql.conf wholesale).
+IMAGE_PRELOAD_LIBRARIES="pg_stat_statements pgaudit"
+
+# The effective value of the LAST shared_preload_libraries assignment in a
+# config file, normalized to a bare comma list: quotes of both kinds and
+# whitespace stripped, trailing comment dropped. Empty when the file has no
+# assignment. The quote stripping is what makes ALTER SYSTEM's single-string
+# form ('"a,b"', which Postgres reads as ONE library named a,b) come out as
+# a,b here — the line this appends then repairs it.
+# Usage: preload_value <config_file>
+preload_value() {
+  grep -E '^[[:space:]]*shared_preload_libraries[[:space:]]*=' "$1" 2>/dev/null | tail -1 \
+    | sed 's/^[^=]*=//; s/#.*$//' | tr -d "'\"[:space:]"
 }
 
-# Ensure pg_stat_statements is in shared_preload_libraries for existing databases
-# This handles databases created before this setting was added
+# True when the file's effective preload list names <lib> as an element —
+# never a substring match: pgaudit.log = 'ddl' on another line must not
+# count as pgaudit being preloaded.
+# Usage: preload_has <config_file> <lib>
+preload_has() {
+  # No pipe into grep -q: it exits on the first match, the writer can take
+  # SIGPIPE, and under pipefail (the unit test) that reads as "not found".
+  case ",$(preload_value "$1")," in
+    *",$2,"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Appends an assignment that keeps the current list and adds <lib>.
+# Usage: add_preload_library <config_file> <lib>
+add_preload_library() {
+  local config_file="$1" lib="$2" current_libs
+  current_libs=$(preload_value "$config_file")
+  echo "shared_preload_libraries = '${current_libs:+${current_libs},}${lib}'" >> "$config_file"
+  # Flush it like the other config appends: a crash before writeback leaves
+  # the new length with zeroed data, and Postgres refuses the whole file.
+  sync "$config_file"
+}
+
+# Repairs a config file torn by a crash between an append and its writeback:
+# the length reached disk, the data did not, and the gap reads back as NUL
+# bytes. Postgres refuses such a file outright ("contains errors") on every
+# start, and greps for a setting miss it, so it never heals by itself. NULs
+# are never valid in a config file, so dropping them loses nothing. The
+# repaired copy is written next to the file, flushed, then moved over it.
+# Usage: heal_nul_bytes <config_file>
+heal_nul_bytes() {
+  local file="$1" tmp
+  [ -f "$file" ] || return 0
+  tr -d '\000' < "$file" | cmp -s - "$file" && return 0
+  echo "wrapper: $(basename "$file") holds NUL bytes from a torn write, removing them"
+  tmp="$file.heal.$$"
+  tr -d '\000' < "$file" > "$tmp"
+  chmod --reference="$file" "$tmp" 2>/dev/null || true
+  chown --reference="$file" "$tmp" 2>/dev/null || true
+  sync "$tmp"
+  mv -f "$tmp" "$file"
+  sync "$file"
+}
+
+# postgresql.conf always carries the image's list (init-ssl.sh wrote it;
+# older volumes get it appended). postgresql.auto.conf is only touched when
+# it already assigns the GUC — an ALTER SYSTEM there overrides
+# postgresql.conf as a whole, so a list set by the operator without the
+# image's libraries would silently drop them.
+# Usage: ensure_image_preload_libraries <postgresql.conf> <postgresql.auto.conf>
+ensure_image_preload_libraries() {
+  local conf="$1" auto_conf="$2" file lib
+  [ -f "$conf" ] || return 0
+  for file in "$conf" "$auto_conf"; do
+    [ -f "$file" ] || continue
+    if [ "$file" = "$auto_conf" ] && ! grep -qE '^[[:space:]]*shared_preload_libraries[[:space:]]*=' "$file"; then
+      continue
+    fi
+    for lib in $IMAGE_PRELOAD_LIBRARIES; do
+      preload_has "$file" "$lib" && continue
+      echo "wrapper: adding $lib to shared_preload_libraries in $(basename "$file")"
+      add_preload_library "$file" "$lib"
+    done
+  done
+}
+
 AUTO_CONF_FILE="$PGDATA/postgresql.auto.conf"
 
 # Raise max_connections so PgBouncer (3 replicas × default_pool_size=20 = 60
 # backend connections) doesn't exhaust the PostgreSQL default of 100. Writing
 # to auto.conf overrides postgresql.conf without touching the file Postgres
 # manages itself. Skipped if already set (e.g. via ALTER SYSTEM by the user).
+heal_nul_bytes "$AUTO_CONF_FILE"
 if [ -f "$POSTGRES_CONF_FILE" ] && ! grep -q "^[[:space:]]*max_connections" "$AUTO_CONF_FILE" 2>/dev/null; then
   echo "wrapper: setting max_connections = 500 in postgresql.auto.conf"
   echo "max_connections = 500" >> "$AUTO_CONF_FILE"
+  sync "$AUTO_CONF_FILE"
 fi
-if [ -f "$POSTGRES_CONF_FILE" ] && ! grep -q "pg_stat_statements" "$POSTGRES_CONF_FILE"; then
-  echo "Adding pg_stat_statements to shared_preload_libraries..."
-  add_pg_stat_statements "$POSTGRES_CONF_FILE"
-  # Only update auto.conf if it has shared_preload_libraries set (which would override postgresql.conf)
-  # and doesn't already have pg_stat_statements
-  if grep -q "^[[:space:]]*shared_preload_libraries" "$AUTO_CONF_FILE" 2>/dev/null && ! grep -q "pg_stat_statements" "$AUTO_CONF_FILE" 2>/dev/null; then
-    add_pg_stat_statements "$AUTO_CONF_FILE"
-  fi
-fi
+ensure_image_preload_libraries "$POSTGRES_CONF_FILE" "$AUTO_CONF_FILE"
 
 # -----------------------------------------------------------------------------
 # WAL archiving + PITR (tool-agnostic env contract)
@@ -634,9 +701,9 @@ validate_wal_archive_bucket() {
 
   if [ -n "$invalid" ]; then
     if [ "$invalid" = "uuid-shape" ]; then
-      echo "pgbackrest: WAL_ARCHIVE_BUCKET=\"${val}\" looks invalid (uuid-shape); refusing to enable archiving. If this UUID is your legitimate bucket name, set WAL_ARCHIVE_BUCKET_ALLOW_UUID=1 to override." >&2
+      echo "pgbackrest: WAL archiving is off this boot: WAL_ARCHIVE_BUCKET=\"${val}\" doesn't resolve to a bucket name (uuid-shape). Disable and re-enable point-in-time recovery, or contact support. If this UUID really is your bucket's name, set WAL_ARCHIVE_BUCKET_ALLOW_UUID=1 and redeploy." >&2
     else
-      echo "pgbackrest: WAL_ARCHIVE_BUCKET=\"${val}\" looks invalid (${invalid}); refusing to enable archiving" >&2
+      echo "pgbackrest: WAL archiving is off this boot: WAL_ARCHIVE_BUCKET=\"${val}\" doesn't resolve to a bucket name (${invalid}). Disable and re-enable point-in-time recovery, or contact support." >&2
     fi
     # Export so pgbackrest-init.sh can write the sentinel during initdb.
     # Writing to PGDATA here would break initdb on a fresh volume:
@@ -1444,6 +1511,13 @@ bootstrap_pgbackrest_stanza() {
     echo "pgbackrest: using repo1-path=${repo_path}"
 
     while true; do
+      # Follow the marker on every attempt: the backup watcher can move
+      # archiving to a fresh path while this loop is still retrying (its
+      # half-created-stanza heal — a stanza-create at the old path fails the
+      # same way forever), and the new path is where the stanza belongs.
+      if marker_path=$(cat "$PGBACKREST_REPO_PATH_MARKER" 2>/dev/null) && [ -n "$marker_path" ]; then
+        export PGBACKREST_REPO1_PATH="$marker_path"
+      fi
       if gosu postgres pgbackrest --stanza=main stanza-create; then
         echo "pgbackrest: stanza-create completed"
         # Clear the timeout sentinel — a successful stanza-create either
@@ -1675,11 +1749,11 @@ EOF
 # so pgbackrest accepts --delta and checksum-diffs the partial PGDATA
 # against the base, only refetching what's missing.
 restore_from_pgbackrest_if_empty_volume() {
-  # Log gate state up front so post-mortems on "why did pgbackrest restore
-  # run when I expected it to be skipped" don't require guessing.
-  echo "pgbackrest: restore-gate WAL_RECOVER_FROM_BUCKET=${WAL_RECOVER_FROM_BUCKET:+set} POSTGRES_RECOVERY_TARGET_TIME=${POSTGRES_RECOVERY_TARGET_TIME:+set} PG_VERSION=$([ -f "$PGDATA/PG_VERSION" ] && echo present || echo missing) PG_CONTROL=$([ -f "$PGDATA/global/pg_control" ] && echo present || echo missing) RESTORED_MARKER=$([ -f "$PGBACKREST_RESTORED_MARKER" ] && echo present || echo missing) PGDATA=$PGDATA"
-
   [ -z "${WAL_RECOVER_FROM_BUCKET:-}" ] && return 0
+  # A point-in-time restore is configured: log the gate state so "why did
+  # the restore run (or not)" can be read from the log.
+  echo "pgbackrest: restore-gate POSTGRES_RECOVERY_TARGET_TIME=${POSTGRES_RECOVERY_TARGET_TIME:+set} PG_VERSION=$([ -f "$PGDATA/PG_VERSION" ] && echo present || echo missing) PG_CONTROL=$([ -f "$PGDATA/global/pg_control" ] && echo present || echo missing) RESTORED_MARKER=$([ -f "$PGBACKREST_RESTORED_MARKER" ] && echo present || echo missing) PGDATA=$PGDATA"
+
   [ -z "${POSTGRES_RECOVERY_TARGET_TIME:-}" ] && return 0
   [ -f "$PGBACKREST_RESTORED_MARKER" ] && return 0
   # PG_VERSION + pg_control both present = completed external restore.
@@ -1765,7 +1839,7 @@ EOF
        --delta \
        --type="$restore_type" --target="$restore_target" \
        --target-action=promote; then
-    echo "pgbackrest: restore from source bucket failed; fix env vars (WAL_RECOVER_FROM_*, POSTGRES_RECOVERY_TARGET_TIME, POSTGRES_RECOVERY_TARGET_XID) and redeploy" >&2
+    echo "pgbackrest: The point-in-time restore couldn't read the archive. Check the source bucket still exists, then redeploy. If it keeps failing, contact support." >&2
     exit 1
   fi
 
@@ -1930,32 +2004,14 @@ configure_pgbackrest_recovery
 # empty, so its "postgresql.conf exists AND cert missing → regenerate" branch
 # didn't fire. Re-check now that the volume is in its final state. We only
 # regenerate cert files; postgresql.conf is already restored from source and
-# already references these paths, so we don't re-run init-ssl.sh (which would
-# append duplicate ssl_*_file lines and clobber any custom
-# shared_preload_libraries with `'pg_stat_statements'`).
+# already references these paths, so init-ssl.sh runs in its certificates-only
+# mode (the full run would append duplicate ssl_*_file lines and clobber any
+# custom shared_preload_libraries with the image's own list). It is the same
+# code every other boot runs, so the restored database's certificate names
+# the same hostnames as any other: the private domain and the public proxy.
 if [ -f "$POSTGRES_CONF_FILE" ] && [ ! -f "$SSL_DIR/server.crt" ]; then
   echo "Generating SSL certs after restore (cert files were not in pgbackrest backup)..."
-  sudo mkdir -p "$SSL_DIR"
-  sudo chown postgres:postgres "$SSL_DIR"
-  openssl req -new -x509 -days "${SSL_CERT_DAYS:-820}" -nodes -text \
-    -out "$SSL_DIR/root.crt" -keyout "$SSL_DIR/root.key" -subj "/CN=root-ca"
-  chmod og-rwx "$SSL_DIR/root.key"
-  openssl req -new -nodes -text \
-    -out "$SSL_DIR/server.csr" -keyout "$SSL_DIR/server.key" -subj "/CN=localhost"
-  chown postgres:postgres "$SSL_DIR/server.key"
-  chmod og-rwx "$SSL_DIR/server.key"
-  cat >| "$SSL_DIR/v3.ext" <<EOF
-[v3_req]
-authorityKeyIdentifier = keyid, issuer
-basicConstraints = critical, CA:TRUE
-keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment
-subjectAltName = DNS:localhost
-EOF
-  openssl x509 -req -in "$SSL_DIR/server.csr" -extfile "$SSL_DIR/v3.ext" \
-    -extensions v3_req -text -days "${SSL_CERT_DAYS:-820}" \
-    -CA "$SSL_DIR/root.crt" -CAkey "$SSL_DIR/root.key" -CAcreateserial \
-    -out "$SSL_DIR/server.crt"
-  chown postgres:postgres "$SSL_DIR/server.crt"
+  INIT_SSL_CERTS_ONLY=1 bash "$INIT_SSL_SCRIPT"
 fi
 
 # Unset PG* libpq env vars BEFORE forking pgbackrest's stanza-create / watcher
@@ -2083,8 +2139,9 @@ fork_post_upgrade_analyze() {
 # so re-applying a value that names a library the new major's image doesn't
 # ship would pass here and then refuse every subsequent boot or connection,
 # which is the exact disaster class not carrying the file avoids. The image
-# also actively manages shared_preload_libraries itself (pg_stat_statements,
-# see add_pg_stat_statements above).
+# also actively manages shared_preload_libraries itself (pg_stat_statements
+# and pgaudit, see ensure_image_preload_libraries above), so the libraries
+# the platform relies on are back on the first boot regardless.
 # postgresql.conf itself is not re-applied: on this image it is initdb +
 # entrypoint output, not a user surface — its stash stays as reference.
 # One-shot across restarts via the marker's needsConfigReview flag.
@@ -2146,8 +2203,8 @@ fork_post_upgrade_config_restore() {
           # non-archiving image restoring it is harmless, but with archiving
           # enabled a stashed 'minimal' would refuse the next boot
           # (archive_mode=on requires wal_level >= replica).
-          if [ "$key" = "wal_level" ] && [ -n "${WAL_ARCHIVE_BUCKET:-}" ]; then
-            echo "post-upgrade:   wal_level: not re-applied (archiving is enabled on this image; a stashed value below 'replica' would refuse the next boot)"
+          if [ "$key" = "wal_level" ] && [ -n "${WAL_ARCHIVE_BUCKET:-}" ] && [ "$value" = "'minimal'" ]; then
+            echo "post-upgrade:   wal_level=minimal: not re-applied (archiving requires replica or logical)"
             skipped=$((skipped + 1)); continue
           fi
           case " $CONFIG_RESTORE_SKIP_GUCS " in
@@ -2314,6 +2371,13 @@ _rx_suspect_indexes() {
       WHERE d.classid = 'pg_class'::regclass
         AND d.refclassid = 'pg_collation'::regclass
         AND d.refobjid IN (SELECT oid FROM suspect)
+      UNION
+      -- PostgreSQL omits pg_depend edges to pinned default collation.
+      -- Boolean expressions and partial predicates have indcollation=0.
+      -- Conservatively rebuild these when default ordering is suspect.
+      SELECT i.indexrelid FROM pg_index i
+      WHERE (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL)
+        AND 100::oid IN (SELECT oid FROM suspect)
     )
     SELECT DISTINCT (EXISTS (SELECT 1 FROM pg_constraint x WHERE x.conindid = i.indexrelid AND x.contype = 'x'))::int
            || ' ' || format('%I.%I', n.nspname, c.relname)

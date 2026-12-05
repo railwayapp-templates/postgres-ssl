@@ -21,6 +21,7 @@ PG_VERSION="${PG_VERSION:-17}"
 IMAGE="postgres-ssl-pitr:${PG_VERSION}"
 NET="pgssl-test-net"
 MINIO="minio-test"
+MINIO_IMAGE="postgres-ssl-test-minio:local"
 MINIO_USER="minioadmin"
 MINIO_PASS="minioadmin123"
 BUCKET="pgbackrest"
@@ -60,7 +61,7 @@ fail_dump() {
   local label="$1"; shift
   echo "${R}--- failure detail (${label}) ---${N}" >&2
   for c in "$@"; do
-    if docker ps -a --format '{{.Names}}' | grep -q "^${c}$"; then
+    if docker ps -a --format '{{.Names}}' | grep "^${c}$" >/dev/null; then
       local cstate
       cstate=$(docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$c" 2>/dev/null)
       echo "${R}--- docker logs ${c} ($cstate) (last 60) ---${N}" >&2
@@ -83,7 +84,7 @@ assert_eq() {
 
 assert_contains() {
   local haystack="$1" needle="$2" msg="$3"
-  if echo "$haystack" | grep -qF -- "$needle"; then return 0; fi
+  if echo "$haystack" | grep -F -- "$needle" >/dev/null; then return 0; fi
   echo "  expected to contain: $needle"
   echo "  actual:              $haystack"
   echo "  msg:                 $msg"
@@ -104,6 +105,21 @@ assert_file_present() {
   echo "  expected present: $path"
   echo "  msg:              $msg"
   return 1
+}
+
+# Every container gets PGDATA at the volume root unless the test says
+# otherwise (a later -e PGDATA=... wins). That is what the tests that leave
+# PGDATA alone have always meant, and what the PostgreSQL 17 and older base
+# images default to. PostgreSQL 18's base image moved its default to
+# /var/lib/postgresql/18/docker, outside the volume, where wrapper.sh refuses
+# to boot: without this, no test that leaves PGDATA alone can run on 18.
+docker() {
+  if [ "${1:-}" = run ]; then
+    shift
+    command docker run -e "PGDATA=/var/lib/postgresql/data" "$@"
+  else
+    command docker "$@"
+  fi
 }
 
 # ----- environment management ------------------------------------------------
@@ -147,12 +163,10 @@ ensure_network() {
 }
 
 ensure_minio() {
-  if ! docker image inspect postgres-test-minio:01ce918-d6541ea >/dev/null 2>&1; then
-    log "building pinned MinIO test tools from official source"
-    docker build -f "$REPO_ROOT/test/minio.Dockerfile" \
-      -t postgres-test-minio:01ce918-d6541ea "$REPO_ROOT/test" || exit 1
-  fi
-  if docker ps --format '{{.Names}}' | grep -q "^${MINIO}$"; then
+  log "building test MinIO server and client"
+  docker build -q -f "$REPO_ROOT/test/Dockerfile.minio" \
+    -t "$MINIO_IMAGE" "$REPO_ROOT/test" >/dev/null || exit 1
+  if docker ps --format '{{.Names}}' | grep "^${MINIO}$" >/dev/null; then
     return
   fi
   log "starting MinIO"
@@ -163,10 +177,10 @@ ensure_minio() {
     -e "MINIO_ROOT_USER=$MINIO_USER" \
     -e "MINIO_ROOT_PASSWORD=$MINIO_PASS" \
     -v minio-test-data:/data \
-    postgres-test-minio:01ce918-d6541ea server /data >/dev/null
+    "$MINIO_IMAGE" server /data >/dev/null || exit 1
   # wait for ready
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if docker run --rm --network "$NET" --entrypoint /bin/sh postgres-test-minio:01ce918-d6541ea -c \
+    if docker run --rm --network "$NET" --entrypoint /bin/sh "$MINIO_IMAGE" -c \
        "mc alias set local http://${MINIO}:9000 ${MINIO_USER} ${MINIO_PASS}" >/dev/null 2>&1; then
       return
     fi
@@ -177,7 +191,7 @@ ensure_minio() {
 }
 
 mc() {
-  docker run --rm --network "$NET" --entrypoint /bin/sh postgres-test-minio:01ce918-d6541ea -c "
+  docker run --rm --network "$NET" --entrypoint /bin/sh "$MINIO_IMAGE" -c "
     mc alias set local http://${MINIO}:9000 ${MINIO_USER} ${MINIO_PASS} >/dev/null
     $*
   "
@@ -314,11 +328,23 @@ wait_for_promoted() {
 # that's actually there — a moment later fail_dump's own `docker logs` call
 # on the same container sees it fine. Tests that assert on a log message
 # following an expected-exit should use this instead of a one-shot grep.
+# True when the container's combined log matches. Captures the log first and
+# greps the copy: `docker logs | grep -q` under `pipefail` reports 141 when
+# grep exits on an early match and SIGPIPEs docker, so a line near the top of
+# a long log reads as missing (see logs_on_stream). grep options pass through.
+# Usage: logs_have <container> [grep options] <pattern>
+logs_have() {
+  local logs
+  logs=$(docker logs "$1" 2>&1)
+  shift
+  grep -q "$@" <<<"$logs"
+}
+
 wait_for_log_line() {
   local container="$1" pattern="$2" timeout="${3:-10}"
   local deadline=$(($(date +%s) + timeout))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    docker logs "$container" 2>&1 | grep -q -- "$pattern" && return 0
+    logs_have "$container" -- "$pattern" && return 0
     sleep 0.5
   done
   return 1
@@ -416,6 +442,544 @@ t_vanilla_boot() {
   docker volume rm "$vol" >/dev/null
 }
 
+# ----- certificates ----------------------------------------------------------
+#
+# The TCP proxy forwards bytes, so a client on the public internet ends its
+# TLS session at postgres and verifies the certificate init-ssl.sh issued.
+# These tests dial the server by the names Railway hands out (docker network
+# aliases stand in for the private domain and the proxy domain) from a second
+# container that holds nothing but a copy of root.crt.
+
+SSL_CERTS_DIR=/var/lib/postgresql/data/certs
+# The layout Railway's template runs: the data directory one level below the
+# volume root, beside certs/.
+SSL_PGDATA=/var/lib/postgresql/data/pgdata
+SSL_PRIVATE_NAME=postgres.railway.internal
+SSL_PROXY_NAME=hopper.proxy.rlwy.net
+
+# ssl_boot <name> <vol> [docker run args...]: (re)create the server container
+# on <vol>, answering to every name the tests dial.
+ssl_boot() {
+  local name="$1" vol="$2"; shift 2
+  # Every server here answers to the same names, so a server left behind by
+  # a failed test would share them with this one and take half the dials.
+  docker rm -f $(docker ps -aq --filter "label=postgres-ssl-e2e-ssl=1") >/dev/null 2>&1 || true
+  docker run -d --name "$name" --label postgres-ssl-e2e=1 --label postgres-ssl-e2e-ssl=1 --network "$NET" \
+    --network-alias "$SSL_PRIVATE_NAME" --network-alias "$SSL_PROXY_NAME" \
+    --network-alias other.proxy.rlwy.net \
+    -e POSTGRES_PASSWORD=test -e "PGDATA=$SSL_PGDATA" \
+    -v "$vol:/var/lib/postgresql/data" \
+    "$@" "$IMAGE" >/dev/null
+  wait_for_pg "$name"
+}
+
+ssl_ca_pem() { docker exec "$1" cat "$SSL_CERTS_DIR/root.crt"; }
+ssl_ca_fingerprint() {
+  docker exec "$1" openssl x509 -noout -fingerprint -sha256 -in "$SSL_CERTS_DIR/root.crt" | cut -d= -f2
+}
+ssl_server_sans() {
+  docker exec "$1" openssl x509 -noout -ext subjectAltName -in "$SSL_CERTS_DIR/server.crt" \
+    | tail -n +2 | tr -d ' \n'
+}
+
+# ssl_key_sig <container> <file>: "<curve or rsa> <signature algorithm>".
+ssl_key_sig() {
+  docker exec "$1" openssl x509 -noout -text -in "$2" | awk '
+    /Public Key Algorithm: rsaEncryption/ { k = "rsa" }
+    /ASN1 OID:/ { k = $3 }
+    /Signature Algorithm:/ && !s { s = $3 }
+    END { print k, s }'
+}
+
+# ssl_verify_full <host> <ca pem>: a client with only the CA, verifying both
+# the chain and the hostname it dialed. Prints psql's output.
+ssl_verify_full() {
+  local host="$1" ca="$2"
+  docker run --rm --label postgres-ssl-e2e=1 --network "$NET" \
+    -e "CA_PEM=$ca" -e PGPASSWORD=test -e PGCONNECT_TIMEOUT=10 \
+    --entrypoint bash "$IMAGE" -c \
+    'printf "%s\n" "$CA_PEM" > /tmp/root.crt && psql "host='"$host"' user=postgres dbname=postgres sslmode=verify-full sslrootcert=/tmp/root.crt" -At -c "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"' 2>&1
+}
+
+# Run a command in a throwaway root shell over a stopped server's volume.
+ssl_in_volume() {
+  local vol="$1"; shift
+  docker run --rm --label postgres-ssl-e2e=1 -u root -v "$vol:/var/lib/postgresql/data" \
+    --entrypoint bash "$IMAGE" -c "$*"
+}
+
+t_ssl_public_proxy_verify_full() {
+  local t="${FUNCNAME[0]}" name=t-sslproxy-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  local ca out host
+  ca=$(ssl_ca_pem "$name")
+  for host in "$SSL_PRIVATE_NAME" "$SSL_PROXY_NAME"; do
+    out=$(ssl_verify_full "$host" "$ca")
+    assert_eq "$out" "t" "sslmode=verify-full must connect when dialing $host" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  done
+  # The hostname check is real: a name the certificate does not carry is refused.
+  out=$(ssl_verify_full other.proxy.rlwy.net "$ca")
+  assert_contains "$out" "does not match host name" "a hostname outside the certificate must be refused" || { ko "$t" ""; return; }
+
+  # A server certificate marked as a CA is refused by strict verifiers (rustls).
+  out=$(docker exec "$name" openssl x509 -noout -ext basicConstraints,extendedKeyUsage -in "$SSL_CERTS_DIR/server.crt")
+  assert_contains "$out" "CA:FALSE" "the server certificate must not be a CA" || { ko "$t" ""; return; }
+  assert_contains "$out" "TLS Web Server Authentication" "the server certificate must be for server authentication" || { ko "$t" ""; return; }
+  out=$(docker exec "$name" openssl verify -x509_strict -purpose sslserver -CAfile "$SSL_CERTS_DIR/root.crt" "$SSL_CERTS_DIR/server.crt" 2>&1)
+  assert_contains "$out" ": OK" "the chain must pass openssl's strict server verification" || { ko "$t" ""; return; }
+
+  # CNSA 1.0: P-384 keys, SHA-384 signatures, for the CA and the server.
+  assert_eq "$(ssl_key_sig "$name" "$SSL_CERTS_DIR/root.crt")" "secp384r1 ecdsa-with-SHA384" "a new CA must be P-384 / SHA-384" || { ko "$t" ""; return; }
+  assert_eq "$(ssl_key_sig "$name" "$SSL_CERTS_DIR/server.crt")" "secp384r1 ecdsa-with-SHA384" "a new server certificate must be P-384 / SHA-384" || { ko "$t" ""; return; }
+  out=$(docker exec "$name" bash -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 </dev/null 2>&1' || true)
+  assert_contains "$out" "Peer signature type: ecdsa_secp384r1_sha384" "the server must authenticate the handshake with its P-384 key" || { ko "$t" ""; return; }
+
+  # The CA reaches the client two ways, and they must agree: the fingerprint
+  # in the deploy logs, and the CA the server sends in the TLS handshake.
+  local fp wire_fp
+  fp=$(ssl_ca_fingerprint "$name")
+  logs_have "$name" "sha256 fingerprint $fp" || { ko "$t" "boot log does not carry the CA fingerprint $fp"; fail_dump "$t" "$name"; return; }
+  wire_fp=$(docker run --rm --label postgres-ssl-e2e=1 --network "$NET" --entrypoint bash "$IMAGE" -c \
+    'openssl s_client -starttls postgres -connect '"$SSL_PROXY_NAME"':5432 -showcerts </dev/null 2>/dev/null \
+       | awk "/BEGIN CERTIFICATE/{c=\"\"} {c=c \$0 \"\n\"} /END CERTIFICATE/{last=c} END{printf \"%s\", last}" \
+       | openssl x509 -noout -fingerprint -sha256 | cut -d= -f2')
+  assert_eq "$wire_fp" "$fp" "the CA sent in the handshake must be the one named in the logs" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+t_ssl_proxy_attached_later_keeps_ca() {
+  local t="${FUNCNAME[0]}" name=t-ssllater-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  # Day one: private networking only, the way every database starts.
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" \
+    || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  local ca fp out
+  ca=$(ssl_ca_pem "$name"); fp=$(ssl_ca_fingerprint "$name")
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_contains "$out" "does not match host name" "before a proxy exists the proxy name is not in the certificate" || { ko "$t" ""; return; }
+
+  # A TCP proxy is attached: the service redeploys with the proxy variables.
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start with a proxy attached"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "attaching a proxy must not replace the CA clients pinned" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  # The client still holds the CA it copied on day one.
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full through the proxy name with the CA pinned before the proxy existed" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PRIVATE_NAME" "$ca")
+  assert_eq "$out" "t" "the private name must keep verifying" || { ko "$t" ""; return; }
+
+  # The proxy is replaced by one on another hostname.
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e RAILWAY_TCP_PROXY_DOMAIN=other.proxy.rlwy.net \
+    || { ko "$t" "postgres did not start with the new proxy"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "changing the proxy must not replace the CA" || { ko "$t" ""; return; }
+  out=$(ssl_verify_full other.proxy.rlwy.net "$ca")
+  assert_eq "$out" "t" "verify-full through the new proxy name" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_contains "$out" "does not match host name" "the old proxy name must be gone from the certificate" || { ko "$t" ""; return; }
+
+  # Nothing changed: nothing is issued.
+  local before after
+  before=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e RAILWAY_TCP_PROXY_DOMAIN=other.proxy.rlwy.net \
+    || { ko "$t" "postgres did not restart"; fail_dump "$t" "$name"; return; }
+  after=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  assert_eq "$after" "$before" "an unchanged service must keep its server certificate" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+# Volumes created before this change hold a server certificate that names
+# localhost (plus the private domain) and is marked CA:TRUE. The next boot
+# must fix the certificate and leave the CA alone.
+t_ssl_legacy_certificate_resigned_under_same_ca() {
+  local t="${FUNCNAME[0]}" name=t-ssllegacy-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker rm -f "$name" >/dev/null
+  # Exactly what the previous init-ssl.sh ran, as root, the way wrapper.sh's
+  # renewal ran it (root-owned root.key).
+  ssl_in_volume "$vol" '
+    set -e; cd '"$SSL_CERTS_DIR"'; rm -f ./*
+    openssl req -new -x509 -days 820 -nodes -text -out root.crt -keyout root.key -subj "/CN=root-ca" 2>/dev/null
+    chmod 600 root.key
+    openssl req -new -nodes -text -out server.csr -keyout server.key -subj "/CN=localhost" 2>/dev/null
+    chown postgres:postgres server.key; chmod 600 server.key
+    printf "[v3_req]\nauthorityKeyIdentifier = keyid, issuer\nbasicConstraints = critical, CA:TRUE\nkeyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment\nsubjectAltName = DNS:localhost\n" > v3.ext
+    openssl x509 -req -in server.csr -extfile v3.ext -extensions v3_req -text -days 820 -CA root.crt -CAkey root.key -CAcreateserial -out server.crt 2>/dev/null
+    chown postgres:postgres server.crt' || { ko "$t" "could not write the legacy certificates"; return; }
+  local ca fp out
+  ca=$(ssl_in_volume "$vol" "cat $SSL_CERTS_DIR/root.crt")
+  fp=$(ssl_in_volume "$vol" "openssl x509 -noout -fingerprint -sha256 -in $SSL_CERTS_DIR/root.crt | cut -d= -f2")
+
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start on the legacy certificates"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "the legacy CA must be kept" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" openssl x509 -noout -ext basicConstraints -in "$SSL_CERTS_DIR/server.crt")
+  assert_contains "$out" "CA:FALSE" "the legacy CA:TRUE server certificate must be re-issued" || { ko "$t" ""; return; }
+  # The legacy CA is RSA and stays; the server key it now signs is P-384.
+  assert_eq "$(ssl_key_sig "$name" "$SSL_CERTS_DIR/server.crt")" "secp384r1 sha384WithRSAEncryption" "the re-issued server key must be P-384, signed SHA-384 by the RSA CA" || { ko "$t" ""; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full through the proxy with the legacy CA a client already holds" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+t_ssl_renewal_keeps_ca_until_ca_expires() {
+  local t="${FUNCNAME[0]}" name=t-sslrenew-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  # A server certificate already inside the 30-day renewal window, under a
+  # CA with years left: every boot renews the certificate, never the CA.
+  ssl_boot "$name" "$vol" -e SSL_CERT_DAYS=20 -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  local ca fp serial out
+  ca=$(ssl_ca_pem "$name"); fp=$(ssl_ca_fingerprint "$name")
+  serial=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  docker exec "$name" openssl x509 -noout -checkend $((3000 * 86400)) -in "$SSL_CERTS_DIR/root.crt" >/dev/null \
+    || { ko "$t" "the CA must outlive the server certificate by years (SSL_CA_DAYS default)"; return; }
+
+  ssl_boot "$name" "$vol" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start for the renewal"; fail_dump "$t" "$name"; return; }
+  [ "$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")" != "$serial" ] \
+    || { ko "$t" "the expiring server certificate was not renewed"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" openssl x509 -noout -checkend $((800 * 86400)) -in "$SSL_CERTS_DIR/server.crt" >/dev/null \
+    || { ko "$t" "the renewed server certificate must run the default 820 days"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "renewing the server certificate must not replace the CA" || { ko "$t" ""; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "the CA pinned before the renewal must still verify the server" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # A CA that is itself about to expire cannot be saved: a new one is issued,
+  # and the log says clients must fetch it.
+  docker rm -f "$name" >/dev/null
+  ssl_in_volume "$vol" "rm -f $SSL_CERTS_DIR/*"
+  ssl_boot "$name" "$vol" -e SSL_CA_DAYS=20 -e SSL_CERT_DAYS=10 -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start with the short CA"; fail_dump "$t" "$name"; return; }
+  fp=$(ssl_ca_fingerprint "$name")
+  ssl_boot "$name" "$vol" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start when the CA was expiring"; fail_dump "$t" "$name"; return; }
+  [ "$(ssl_ca_fingerprint "$name")" != "$fp" ] || { ko "$t" "a CA within 30 days of expiry must be replaced"; return; }
+  logs_have "$name" "generating a NEW CA" || { ko "$t" "replacing the CA must be announced in the log"; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$(ssl_ca_pem "$name")")
+  assert_eq "$out" "t" "verify-full with the new CA" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+# A bad name in a variable costs that name, never the boot.
+t_ssl_bad_extra_sans_never_stop_boot() {
+  local t="${FUNCNAME[0]}" name=t-sslextra-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" \
+    -e 'SSL_CERT_EXTRA_SANS=other.proxy.rlwy.net, bad/name,*.db.example.com 10.0.0.7,999.1.1.1,DB.Example.COM' \
+    || { ko "$t" "postgres did not start with invalid names in SSL_CERT_EXTRA_SANS"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_server_sans "$name")" \
+    "DNS:*.db.example.com,DNS:db.example.com,DNS:localhost,DNS:other.proxy.rlwy.net,DNS:$SSL_PRIVATE_NAME,IPAddress:10.0.0.7" \
+    "valid extra names are issued, invalid ones dropped" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "ignoring 'bad/name'" || { ko "$t" "the dropped name must be reported"; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "ignoring '999.1.1.1'" || { ko "$t" "the dropped address must be reported"; fail_dump "$t" "$name"; return; }
+  local out
+  out=$(ssl_verify_full other.proxy.rlwy.net "$(ssl_ca_pem "$name")")
+  assert_eq "$out" "t" "verify-full through an extra name" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # A value that looks like an address and that openssl refuses: the
+  # certificate is issued for the platform names alone and postgres starts.
+  local fp; fp=$(ssl_ca_fingerprint "$name")
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e 'SSL_CERT_EXTRA_SANS=:::::' \
+    || { ko "$t" "postgres did not start when openssl refused SSL_CERT_EXTRA_SANS"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_server_sans "$name")" "DNS:localhost,DNS:$SSL_PRIVATE_NAME" "fallback to the platform names" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "openssl refused SSL_CERT_EXTRA_SANS" || { ko "$t" "the refusal must be reported"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "a refused extra name must not replace the CA" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+# The data directory is emptied and initdb runs again on a volume that kept
+# its certs/ (the CA was created by root, so its key is not readable by the
+# postgres user initdb's scripts run as). The CA must survive, and the
+# certificate pass that wrapper.sh runs before initdb must not leave anything
+# in the data directory: initdb refuses a non-empty one.
+t_ssl_reinit_keeps_ca() {
+  local t="${FUNCNAME[0]}" name=t-sslreinit-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" \
+    || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  local ca fp out
+  ca=$(ssl_ca_pem "$name"); fp=$(ssl_ca_fingerprint "$name")
+  docker rm -f "$name" >/dev/null
+
+  # Server certificate kept: wrapper.sh's pass runs with an empty PGDATA.
+  ssl_in_volume "$vol" "rm -rf $SSL_PGDATA && chown root:root $SSL_CERTS_DIR/root.key"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "initdb did not run on a volume that kept its certificates"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "re-initializing the data directory must keep the CA" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full with the CA pinned before the re-init" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  docker rm -f "$name" >/dev/null
+
+  # Server certificate gone: initdb's own run (postgres user) signs with the
+  # root-owned CA key.
+  ssl_in_volume "$vol" "rm -rf $SSL_PGDATA $SSL_CERTS_DIR/server.crt $SSL_CERTS_DIR/server.key && chown root:root $SSL_CERTS_DIR/root.key"
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "initdb did not run with a CA key owned by root"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "initdb must sign with the CA on the volume, not replace it" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full after initdb signed with the existing CA" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+# pgBackRest does not carry certs/ (it backs up PGDATA only), so a restored
+# database issues certificates on its first boot. They must name the same
+# hostnames as any other database's.
+t_ssl_restored_database_names_public_proxy() {
+  local t="${FUNCNAME[0]}"
+  setup_pitr_source >&2 || { ko "$t" "setup_pitr_source failed"; return; }
+  read -r src_name src_vol < "/tmp/pitr-source-${PG_VERSION}"
+  local target; target=$(cat "/tmp/pitr-target-${PG_VERSION}")
+  local src_path; src_path=$(pitr_source_path)
+  local rest_name=t-sslrest-${PG_VERSION}; local rest_vol=${rest_name}-vol
+  new_volume "$rest_vol"
+  docker rm -f "$src_name" >/dev/null 2>&1 || true
+
+  ssl_boot "$rest_name" "$rest_vol" \
+    -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    -e "WAL_RECOVER_FROM_BUCKET=$BUCKET" \
+    -e "WAL_RECOVER_FROM_ENDPOINT=http://${MINIO}:9000" \
+    -e WAL_RECOVER_FROM_REGION=us-east-1 \
+    -e WAL_RECOVER_FROM_KEY=$MINIO_USER \
+    -e WAL_RECOVER_FROM_SECRET=$MINIO_PASS \
+    -e "WAL_RECOVER_FROM_PATH=$src_path" \
+    -e PGBACKREST_REPO1_S3_URI_STYLE=path \
+    -e "POSTGRES_RECOVERY_TARGET_TIME=$target" \
+    || { ko "$t" "restored pg did not start"; fail_dump "$t" "$rest_name"; return; }
+  wait_for_promoted "$rest_name" || { ko "$t" "restored pg did not promote"; fail_dump "$t" "$rest_name"; return; }
+  logs_have "$rest_name" "Generating SSL certs after restore" \
+    || { ko "$t" "the boot did not take the post-restore certificate path"; fail_dump "$t" "$rest_name"; return; }
+
+  local out host
+  for host in "$SSL_PRIVATE_NAME" "$SSL_PROXY_NAME"; do
+    out=$(ssl_verify_full "$host" "$(ssl_ca_pem "$rest_name")")
+    assert_eq "$out" "t" "verify-full against the restored database when dialing $host" || { ko "$t" ""; fail_dump "$t" "$rest_name"; return; }
+  done
+
+  ok "$t"
+  docker rm -f "$rest_name" >/dev/null
+  docker volume rm "$src_vol" "$rest_vol" >/dev/null 2>&1 || true
+}
+
+# ssl_group <container> [s_client args...]: the key exchange a client gets
+# from the server, dialed from inside the server's own container (its openssl
+# is the one that knows the hybrid group). Prints the group, or "refused".
+ssl_group() {
+  local name="$1" out; shift
+  out=$(docker exec "$name" bash -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 "$@" </dev/null 2>&1' _ "$@" || true)
+  if grep -F "Negotiated TLS1.3 group: " <<<"$out" >/dev/null; then
+    out=$(sed -n 's/^Negotiated TLS1.3 group: //p' <<<"$out" | head -1)
+    if [ "$out" = "<NULL>" ]; then echo refused; else echo "$out"; fi
+  elif grep -E "(Peer|Server) Temp Key: " <<<"$out" >/dev/null; then
+    sed -n -E 's/^(Peer|Server) Temp Key: (ECDH, )?([A-Za-z0-9]+),.*/\3/p' <<<"$out" | head -1
+  else
+    echo refused
+  fi
+}
+ssl_groups_lines() { ssl_in_volume "$1" "grep -ci '^[[:space:]]*ssl_groups' $SSL_PGDATA/postgresql.conf || true"; }
+
+# PostgreSQL 18+ offers the hybrid post-quantum key exchange first and keeps
+# the classical groups for every client that lacks it; older majors, which
+# cannot take a list, are left exactly as they were.
+# Volumes from the previous release hold an RSA-2048 CA and an RSA-2048
+# server certificate that is otherwise current (CA:FALSE, every name). The
+# next boot must re-issue only the server certificate, with a P-384 key, and
+# keep the CA every client pinned.
+t_ssl_rsa_server_key_reissued_as_p384() {
+  local t="${FUNCNAME[0]}" name=t-sslp384-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker rm -f "$name" >/dev/null
+  # What the previous init-ssl.sh issued for this service.
+  ssl_in_volume "$vol" '
+    set -e; cd '"$SSL_CERTS_DIR"'; rm -f ./*
+    openssl req -new -x509 -days 3650 -nodes -text -out root.crt -keyout root.key -subj "/CN=root-ca" -addext "keyUsage = critical, keyCertSign, cRLSign" 2>/dev/null
+    chmod 600 root.key
+    openssl req -new -nodes -text -out server.csr -keyout server.key -subj "/CN=localhost" 2>/dev/null
+    chown postgres:postgres server.key; chmod 600 server.key
+    printf "[v3_req]\nauthorityKeyIdentifier = keyid, issuer\nbasicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature, keyEncipherment\nextendedKeyUsage = serverAuth\nsubjectAltName = DNS:localhost,DNS:'"$SSL_PRIVATE_NAME"',DNS:'"$SSL_PROXY_NAME"'\n" > v3.ext
+    openssl x509 -req -in server.csr -extfile v3.ext -extensions v3_req -text -days 820 -CA root.crt -CAkey root.key -CAcreateserial -out server.crt 2>/dev/null
+    chown postgres:postgres server.crt' || { ko "$t" "could not write the RSA certificates"; return; }
+  local ca fp out
+  ca=$(ssl_in_volume "$vol" "cat $SSL_CERTS_DIR/root.crt")
+  fp=$(ssl_in_volume "$vol" "openssl x509 -noout -fingerprint -sha256 -in $SSL_CERTS_DIR/root.crt | cut -d= -f2")
+
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start on the RSA certificates"; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "its key is not ECDSA P-384" || { ko "$t" "the boot did not say why it re-issued"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_ca_fingerprint "$name")" "$fp" "the RSA CA clients pinned must be kept" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_eq "$(ssl_key_sig "$name" "$SSL_CERTS_DIR/server.crt")" "secp384r1 sha384WithRSAEncryption" "the server key must now be P-384, signed SHA-384 by the RSA CA" || { ko "$t" ""; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+  assert_eq "$out" "t" "verify-full with the RSA CA a client already holds" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # Once P-384, the next boot keeps it.
+  local before after
+  before=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not restart"; fail_dump "$t" "$name"; return; }
+  after=$(docker exec "$name" openssl x509 -noout -serial -in "$SSL_CERTS_DIR/server.crt")
+  assert_eq "$after" "$before" "a P-384 server certificate must be kept on the next boot" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
+t_ssl_hybrid_key_exchange() {
+  local t="${FUNCNAME[0]}" name=t-sslpq-${PG_VERSION}; local vol=${name}-vol
+  local hybrid=X25519MLKEM768 default="X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1" out
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  if [ "$PG_VERSION" -lt 18 ]; then
+    # ssl_ecdh_curve takes one elliptic curve: nothing to configure, and a
+    # stray SSL_GROUPS must not reach a server that would refuse to start.
+    out=$(ssl_groups_lines "$vol")
+    assert_eq "$out" "0" "PostgreSQL $PG_VERSION has no ssl_groups; postgresql.conf must not carry one" || { ko "$t" ""; return; }
+    ssl_boot "$name" "$vol" -e "SSL_GROUPS=$default" || { ko "$t" "postgres did not start with SSL_GROUPS set"; fail_dump "$t" "$name"; return; }
+    out=$(ssl_groups_lines "$vol")
+    assert_eq "$out" "0" "SSL_GROUPS must be ignored on PostgreSQL $PG_VERSION" || { ko "$t" ""; return; }
+    out=$(ssl_group "$name")
+    assert_eq "$out" "prime256v1" "PostgreSQL $PG_VERSION keeps its classical key exchange" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+    # One curve is opt-in: SSL_GROUPS=secp384r1 (CNSA 1.0) becomes
+    # ssl_ecdh_curve, and a client without P-384 is then refused.
+    ssl_boot "$name" "$vol" -e "SSL_GROUPS=secp384r1" || { ko "$t" "postgres did not start with SSL_GROUPS=secp384r1"; fail_dump "$t" "$name"; return; }
+    out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_ecdh_curve")
+    assert_eq "$out" "secp384r1" "SSL_GROUPS with one curve must set ssl_ecdh_curve" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    out=$(ssl_group "$name")
+    assert_eq "$out" "secp384r1" "a default client must get P-384" || { ko "$t" ""; return; }
+    out=$(ssl_group "$name" -groups X25519:prime256v1)
+    assert_eq "$out" "refused" "a client without P-384 is refused, which is why this is opt-in" || { ko "$t" ""; return; }
+    # Unset again: the line goes and P-256 is back.
+    ssl_boot "$name" "$vol" || { ko "$t" "postgres did not restart without SSL_GROUPS"; fail_dump "$t" "$name"; return; }
+    out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_ecdh_curve")
+    assert_eq "$out" "prime256v1" "without SSL_GROUPS the image's ssl_ecdh_curve line must go" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+    # ssl_ecdh_curve takes an elliptic curve by its OpenSSL short name, and
+    # Postgres refuses to start on anything else. A TLS group that is not
+    # one, or another spelling of one, is dropped with a warning.
+    local bad
+    for bad in X25519 X25519MLKEM768 P-384; do
+      ssl_boot "$name" "$vol" -e "SSL_GROUPS=$bad" || { ko "$t" "SSL_GROUPS=$bad stopped PostgreSQL $PG_VERSION"; fail_dump "$t" "$name"; return; }
+      logs_have "$name" -F "ignoring SSL_GROUPS='$bad'" || { ko "$t" "no warning for SSL_GROUPS=$bad"; fail_dump "$t" "$name"; return; }
+      out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_ecdh_curve")
+      assert_eq "$out" "prime256v1" "SSL_GROUPS=$bad must leave ssl_ecdh_curve alone" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    done
+    ok "$t"
+    docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+    return
+  fi
+
+  # A new database: the hybrid group for a client that knows it, including
+  # one whose first key share is classical; the old groups for the rest.
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a new database must offer the hybrid group first" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_group "$name" -groups "$hybrid")
+  assert_eq "$out" "$hybrid" "a client offering only the hybrid group must connect" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_group "$name" -groups "*X25519:$hybrid")
+  assert_eq "$out" "$hybrid" "a client that supports the hybrid group must get it even when its key share is X25519" || { ko "$t" ""; return; }
+  # CNSA: the P-384 / ML-KEM-1024 hybrid, and P-384 for a classical client.
+  out=$(ssl_group "$name" -groups SecP384r1MLKEM1024)
+  assert_eq "$out" "SecP384r1MLKEM1024" "a CNSA 2.0 client must get P-384 + ML-KEM-1024" || { ko "$t" ""; return; }
+  out=$(ssl_group "$name" -groups secp384r1)
+  assert_eq "$out" "secp384r1" "a CNSA 1.0 client must get P-384" || { ko "$t" ""; return; }
+  out=$(ssl_group "$name" -groups X25519)
+  assert_eq "$out" "X25519" "a client without the hybrid group must keep X25519" || { ko "$t" ""; return; }
+  out=$(ssl_group "$name" -groups prime256v1)
+  assert_eq "$out" "prime256v1" "a client with only P-256 must still connect" || { ko "$t" ""; return; }
+  out=$(ssl_group "$name" -tls1_2)
+  assert_eq "$out" "X25519" "a TLS 1.2 client must still connect" || { ko "$t" ""; return; }
+
+  # A restart writes nothing twice.
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not restart"; fail_dump "$t" "$name"; return; }
+  out=$(ssl_groups_lines "$vol")
+  assert_eq "$out" "1" "a restart must not add a second ssl_groups line" || { ko "$t" ""; return; }
+
+  # A database created before this image has no such line: it gets one on
+  # its next boot.
+  docker rm -f "$name" >/dev/null
+  ssl_in_volume "$vol" "sed -i '/ssl_groups/d' $SSL_PGDATA/postgresql.conf && chown postgres:postgres $SSL_PGDATA/postgresql.conf"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start on the older volume"; fail_dump "$t" "$name"; return; }
+  out=$(ssl_group "$name" -groups "$hybrid")
+  assert_eq "$out" "$hybrid" "an existing database must offer the hybrid group after one boot" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" stat -c %U "$SSL_PGDATA/postgresql.conf")
+  assert_eq "$out" "postgres" "postgresql.conf must stay owned by postgres" || { ko "$t" ""; return; }
+
+  # SSL_GROUPS replaces the list, here back to the classical groups.
+  ssl_boot "$name" "$vol" -e "SSL_GROUPS=X25519:prime256v1" || { ko "$t" "postgres did not start with SSL_GROUPS"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "X25519:prime256v1" "SSL_GROUPS must replace the list" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_group "$name" -groups "$hybrid")
+  assert_eq "$out" "refused" "with the hybrid group removed, a hybrid-only client must be refused" || { ko "$t" ""; return; }
+  out=$(ssl_groups_lines "$vol")
+  assert_eq "$out" "1" "replacing the list must not leave the old line behind" || { ko "$t" ""; return; }
+  out=$(docker exec "$name" stat -c %U "$SSL_PGDATA/postgresql.conf")
+  assert_eq "$out" "postgres" "postgresql.conf must stay owned by postgres after a rewrite" || { ko "$t" ""; return; }
+
+  # Postgres refuses to start on a list its OpenSSL rejects, so a bad value
+  # is dropped with a warning and the default takes its place.
+  ssl_boot "$name" "$vol" -e "SSL_GROUPS=NOPE768:X25519" || { ko "$t" "a bad SSL_GROUPS stopped the boot"; fail_dump "$t" "$name"; return; }
+  logs_have "$name" -F "ignoring SSL_GROUPS='NOPE768:X25519'" || { ko "$t" "no warning for the bad SSL_GROUPS"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "$default" "a bad SSL_GROUPS must fall back to the default" || { ko "$t" ""; return; }
+
+  # OpenSSL takes "?name" (skip if unknown) and "-name" (remove), and either
+  # can leave no group: Postgres would start and fail every handshake. Both
+  # are dropped like a bad value.
+  local bad
+  for bad in "?NOPE768" "X25519:-X25519"; do
+    ssl_boot "$name" "$vol" -e "SSL_GROUPS=$bad" || { ko "$t" "SSL_GROUPS=$bad stopped the boot"; fail_dump "$t" "$name"; return; }
+    logs_have "$name" -F "ignoring SSL_GROUPS='$bad'" || { ko "$t" "no warning for SSL_GROUPS=$bad"; fail_dump "$t" "$name"; return; }
+    out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+    assert_eq "$out" "$default" "SSL_GROUPS=$bad must fall back to the default" || { ko "$t" ""; return; }
+    out=$(ssl_group "$name")
+    assert_eq "$out" "$hybrid" "with SSL_GROUPS=$bad a client must still connect" || { ko "$t" ""; return; }
+  done
+
+  # An ssl_groups line of the operator's own is theirs: ours goes away.
+  # Postgres reads the "=" as optional and the name in any case, so every
+  # spelling counts. Each round replaces the previous operator line (the
+  # first round also finds the image's line, which must go).
+  local line
+  for line in "ssl_groups 'prime256v1'" "SSL_Groups='prime256v1'" "ssl_groups = 'prime256v1'"; do
+    docker rm -f "$name" >/dev/null
+    ssl_in_volume "$vol" "sed -i '/set by init-ssl.sh/!{/^[[:space:]]*ssl_groups/Id;}' $SSL_PGDATA/postgresql.conf && echo \"$line\" >> $SSL_PGDATA/postgresql.conf && chown postgres:postgres $SSL_PGDATA/postgresql.conf"
+    ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start with the operator's line [$line]"; fail_dump "$t" "$name"; return; }
+    out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+    assert_eq "$out" "prime256v1" "the operator's line [$line] must win" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    out=$(ssl_groups_lines "$vol")
+    assert_eq "$out" "1" "the image's line must be removed beside the operator's [$line]" || { ko "$t" ""; return; }
+  done
+
+  # ssl_ecdh_curve is the same setting under its older name (PostgreSQL 18
+  # keeps it as an alias), so a line under that name is the operator's too.
+  docker rm -f "$name" >/dev/null
+  ssl_in_volume "$vol" "sed -i '/^[[:space:]]*ssl_groups/Id' $SSL_PGDATA/postgresql.conf && echo \"ssl_ecdh_curve = 'prime256v1'\" >> $SSL_PGDATA/postgresql.conf && chown postgres:postgres $SSL_PGDATA/postgresql.conf"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start with the operator's ssl_ecdh_curve line"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SHOW ssl_groups")
+  assert_eq "$out" "prime256v1" "the operator's ssl_ecdh_curve line must win" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(ssl_groups_lines "$vol")
+  assert_eq "$out" "0" "the image must not add its line beside the operator's ssl_ecdh_curve" || { ko "$t" ""; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
 t_runtime_lock_blocks_overlapping_boot() {
   # Two containers on the same volume: the second must not touch the data
   # directory or start postgres until every process of the first is gone.
@@ -450,7 +1014,7 @@ t_runtime_lock_blocks_overlapping_boot() {
     "$IMAGE" >/dev/null
   wait_for_log_line "${name}-b" "another postgres container still holds this volume" 30 \
     || { ko t_runtime_lock_blocks_overlapping_boot "second container did not report waiting on the runtime lock"; fail_dump t_runtime_lock_blocks_overlapping_boot "${name}-b"; return; }
-  if docker logs "${name}-b" 2>&1 | grep -q "starting PostgreSQL"; then
+  if logs_have "${name}-b" "starting PostgreSQL"; then
     ko t_runtime_lock_blocks_overlapping_boot "second container started postgres while the first still held the volume"
     fail_dump t_runtime_lock_blocks_overlapping_boot "${name}-b"
     return
@@ -460,7 +1024,7 @@ t_runtime_lock_blocks_overlapping_boot() {
   # first container dies means a broken wait that returned immediately —
   # which the "starting PostgreSQL" grep alone could miss (postgres takes
   # longer than the grep to log its first line).
-  if docker logs "${name}-b" 2>&1 | grep -q "previous container released the volume"; then
+  if logs_have "${name}-b" "previous container released the volume"; then
     ko t_runtime_lock_blocks_overlapping_boot "second container exited the lock wait while the first still held the volume"
     fail_dump t_runtime_lock_blocks_overlapping_boot "${name}-b"
     return
@@ -582,7 +1146,7 @@ t_requested_stop_still_exits_zero() {
   exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$name")
   assert_eq "$exit_code" "0" "container exit code after requested stop" \
     || { ko t_requested_stop_still_exits_zero ""; fail_dump t_requested_stop_still_exits_zero "$name"; return; }
-  if docker logs "$name" 2>&1 | grep -q "no stop was requested"; then
+  if logs_have "$name" "no stop was requested"; then
     ko t_requested_stop_still_exits_zero "requested stop was misclassified as unasked"
     fail_dump t_requested_stop_still_exits_zero "$name"
     return
@@ -747,7 +1311,7 @@ t_collation_refresh_no_permission_error() {
   sleep 5
   local logs
   logs=$(docker logs "$name" 2>&1)
-  if echo "$logs" | grep -q "collation-refresh:.*Permission denied"; then
+  if echo "$logs" | grep "collation-refresh:.*Permission denied" >/dev/null; then
     ko t_collation_refresh_no_permission_error "collation-refresh temp file was not readable by postgres"
     fail_dump t_collation_refresh_no_permission_error "$name"
     return
@@ -809,6 +1373,8 @@ t_collation_drift_reindexes_before_refresh() {
   # a uuid column — never collatable, must never be touched.
   cd_psql_must "$name" "CREATE SCHEMA \"Weird Schema\"; CREATE COLLATION \"Weird Schema\".\"my coll\" (provider = libc, locale = 'en_US.utf8'); CREATE TABLE \"Weird Schema\".\"w t\"(a text COLLATE \"Weird Schema\".\"my coll\", u uuid); INSERT INTO \"Weird Schema\".\"w t\" VALUES ('x1', gen_random_uuid()), ('x2', gen_random_uuid()); CREATE INDEX \"w idx\" ON \"Weird Schema\".\"w t\"(a); CREATE INDEX w_u_idx ON \"Weird Schema\".\"w t\"(u)" || { ko "$t" "seed failed"; return; }
 
+  cd_psql_must "$name" "CREATE INDEX ct_default_partial ON ct ((length(a))) WHERE a > 'm'; CREATE INDEX ct_default_expression ON ct ((a > 'm'))" || { ko "$t" "implicit default seed failed"; return; }
+
   # Act 1: fake the recorded default-collation version AND the named
   # collation's version, restart.
   cd_psql_must "$name" "SET allow_system_table_mods = on; UPDATE pg_database SET datcollversion = '0.fake' WHERE datname = current_database()" || { ko "$t" "could not fake datcollversion"; return; }
@@ -821,9 +1387,12 @@ t_collation_drift_reindexes_before_refresh() {
   logs=$(docker logs "$name" 2>&1)
   assert_contains "$logs" "collation-refresh: postgres: collation version mismatch — default collation recorded 0.fake" "mismatch logged with recorded vs. provided version" || { ko "$t" "mismatch not logged"; fail_dump "$t" "$name"; return; }
   assert_contains "$logs" "collation-refresh: reindexing postgres.public.ct_a_idx (collation version changed)" "default-collation index rebuilt concurrently" || { ko "$t" "ct_a_idx not rebuilt"; fail_dump "$t" "$name"; return; }
+  for idx in ct_default_partial ct_default_expression; do
+    assert_contains "$logs" "collation-refresh: reindexing postgres.public.$idx (collation version changed)" "implicit default dependency rebuilt" || { ko "$t" "$idx not rebuilt"; fail_dump "$t" "$name"; return; }
+  done
   assert_contains "$logs" "non-concurrently (exclusion constraint" "exclusion index took the non-concurrent path" || { ko "$t" "exclusion index path"; fail_dump "$t" "$name"; return; }
   assert_contains "$logs" 'collation-refresh: reindexing postgres."Weird Schema"."w idx" (collation version changed)' "quote-needing index rebuilt" || { ko "$t" "w idx not rebuilt"; fail_dump "$t" "$name"; return; }
-  if echo "$logs" | grep -q "w_u_idx"; then
+  if echo "$logs" | grep "w_u_idx" >/dev/null; then
     ko "$t" "uuid index was rebuilt although uuid is not collatable"
     fail_dump "$t" "$name"; return
   fi
@@ -916,7 +1485,7 @@ t_collation_drift_failed_reindex_keeps_stamps_stale() {
   logs=$(docker logs "$name" 2>&1)
   assert_contains "$logs" "postgres.public.bt_boom_idx: reindex failed; will retry on next boot" "failing index named in the log" || { ko "$t" "failure line"; fail_dump "$t" "$name"; return; }
   assert_contains "$logs" "collation-refresh: reindexing postgres.public.bt_a_idx (collation version changed)" "the healthy index in the same database was still rebuilt" || { ko "$t" "bt_a_idx"; fail_dump "$t" "$name"; return; }
-  if echo "$logs" | grep -q "collation version stamps refreshed"; then
+  if echo "$logs" | grep "collation version stamps refreshed" >/dev/null; then
     ko "$t" "stamps were reported refreshed despite a failed rebuild"
     fail_dump "$t" "$name"; return
   fi
@@ -988,7 +1557,7 @@ t_invalid_bucket_skips_archive() {
     # suite-load. Without this polling loop, the test is a flake.
     local log_deadline=$(($(date +%s) + 30)) log_hit=0
     while [ "$(date +%s)" -lt "$log_deadline" ]; do
-      if docker logs "$name" 2>&1 | grep -q "WAL_ARCHIVE_BUCKET.*looks invalid"; then
+      if logs_have "$name" "WAL_ARCHIVE_BUCKET.*doesn't resolve to a bucket name"; then
         log_hit=1; break
       fi
       sleep 1
@@ -1016,7 +1585,7 @@ t_archiving_boot() {
   # Wait up to 15s for stanza-create to complete (it runs in background).
   local deadline=$(($(date +%s) + 15)) found=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs "$name" 2>&1 | grep -q "stanza-create completed"; then found=1; break; fi
+    if logs_have "$name" "stanza-create completed"; then found=1; break; fi
     sleep 1
   done
   [ "$found" = "1" ] || { ko t_archiving_boot "stanza-create did not complete"; fail_dump t_archiving_boot "$name"; return; }
@@ -1077,7 +1646,7 @@ t_archiving_boot_survives_pghostaddr() {
   # succeeding.
   local sc_deadline=$(($(date +%s) + 60)) found=0
   while [ "$(date +%s)" -lt "$sc_deadline" ]; do
-    if docker logs "$name" 2>&1 | grep -q "stanza-create completed"; then found=1; break; fi
+    if logs_have "$name" "stanza-create completed"; then found=1; break; fi
     sleep 1
   done
   [ "$found" = "1" ] || { ko t_archiving_boot_survives_pghostaddr "stanza-create did not complete despite PGHOSTADDR"; fail_dump t_archiving_boot_survives_pghostaddr "$name"; return; }
@@ -1111,19 +1680,130 @@ t_alter_system_survives_restart() {
   docker volume rm "$vol" >/dev/null
 }
 
+# pgaudit is image-managed like pg_stat_statements: preloaded on every
+# volume by init-ssl.sh at initdb and by the wrapper on every boot, because
+# it refuses to load any other way (so CREATE EXTENSION — the dashboard's
+# Install button — must find it already there) and is inert until
+# pgaudit.log is set. Three volume shapes: fresh, one initialized before the
+# image preloaded pgaudit (its postgresql.conf names pg_stat_statements
+# alone), and an operator ALTER SYSTEM list that overrides postgresql.conf
+# without the image's libraries — with a pgaudit.* GUC on another line of
+# auto.conf, so the check must match the list, not the file.
+t_pgaudit_preloaded_by_image() {
+  local t=t_pgaudit_preloaded_by_image
+  local name=t-pgaudit-${PG_VERSION}
+  local vol=${name}-vol
+  rebuild_image  # asserts on init-ssl.sh / wrapper.sh behavior, which the tag alone does not pin
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -v "$vol:/var/lib/postgresql/data"
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  local libs
+  libs=$(docker exec "$name" psql -U postgres -At -c "SHOW shared_preload_libraries")
+  assert_eq "$libs" "pg_stat_statements,pgaudit" "fresh volume preloads both image libraries" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  # One session: the SET scopes pgaudit.log to it, and the CREATE TABLE is the
+  # DDL it must log (pgaudit's SESSION line goes to the server log stream).
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE EXTENSION pgaudit" \
+    -c "SET pgaudit.log = 'ddl'; CREATE TABLE pgaudit_canary (id int)" >/dev/null \
+    || { ko "$t" "CREATE EXTENSION pgaudit / audited DDL failed"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "AUDIT: SESSION,.*,DDL,CREATE TABLE,TABLE,public.pgaudit_canary" 10 \
+    || { ko "$t" "no pgaudit SESSION line for the CREATE TABLE in the server log"; fail_dump "$t" "$name"; return; }
+
+  # A volume from before the image preloaded pgaudit.
+  docker exec "$name" sed -i "s/^shared_preload_libraries = 'pg_stat_statements,pgaudit'$/shared_preload_libraries = 'pg_stat_statements'/" /var/lib/postgresql/data/postgresql.conf
+  docker restart "$name" >/dev/null
+  wait_for_pg "$name" || { ko "$t" "postgres did not come back (legacy postgresql.conf)"; fail_dump "$t" "$name"; return; }
+  libs=$(docker exec "$name" psql -U postgres -At -c "SHOW shared_preload_libraries")
+  assert_eq "$libs" "pg_stat_statements,pgaudit" "wrapper re-adds pgaudit to a legacy postgresql.conf" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "adding pgaudit to shared_preload_libraries in postgresql.conf" 5 \
+    || { ko "$t" "wrapper did not report the postgresql.conf repair"; fail_dump "$t" "$name"; return; }
+
+  # An operator list in auto.conf that drops the image's libraries, with a
+  # pgaudit GUC on a neighbouring line.
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 \
+    -c "ALTER SYSTEM SET pgaudit.log = 'ddl'" \
+    -c "ALTER SYSTEM SET shared_preload_libraries = pg_stat_statements" >/dev/null \
+    || { ko "$t" "ALTER SYSTEM failed"; fail_dump "$t" "$name"; return; }
+  docker restart "$name" >/dev/null
+  wait_for_pg "$name" || { ko "$t" "postgres did not come back (auto.conf override)"; fail_dump "$t" "$name"; return; }
+  libs=$(docker exec "$name" psql -U postgres -At -c "SHOW shared_preload_libraries")
+  assert_eq "$libs" "pg_stat_statements,pgaudit" "wrapper re-adds pgaudit to an operator auto.conf list" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "adding pgaudit to shared_preload_libraries in postgresql.auto.conf" 5 \
+    || { ko "$t" "wrapper did not report the auto.conf repair"; fail_dump "$t" "$name"; return; }
+  # The system-wide pgaudit.log now audits every session's DDL.
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE TABLE pgaudit_canary_2 (id int)" >/dev/null \
+    || { ko "$t" "DDL failed after the auto.conf repair"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "AUDIT: SESSION,.*,DDL,CREATE TABLE,TABLE,public.pgaudit_canary_2" 10 \
+    || { ko "$t" "no pgaudit SESSION line under the system-wide pgaudit.log"; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
+# PostGIS ships in the image like pgvector: no preload, a CREATE EXTENSION
+# away on a fresh volume. ST_Transform needs PROJ's data files, which only a
+# full dependency install brings, so it proves more than the .so resolving.
+t_postgis_create_extension() {
+  local t=t_postgis_create_extension
+  local name=t-postgis-${PG_VERSION}
+  local vol=${name}-vol
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -v "$vol:/var/lib/postgresql/data"
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE EXTENSION postgis" \
+    -c "CREATE TABLE places (id int, geom geometry(Point, 4326))" \
+    -c "INSERT INTO places VALUES (1, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326))" \
+    -c "CREATE INDEX places_geom_idx ON places USING gist (geom)" >/dev/null \
+    || { ko "$t" "CREATE EXTENSION postgis / geometry table failed"; fail_dump "$t" "$name"; return; }
+
+  local hit x
+  hit=$(docker exec "$name" psql -U postgres -Atq -c "SET enable_seqscan = off" -c "SELECT id FROM places WHERE ST_DWithin(geom, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326), 0.01)")
+  assert_eq "$hit" "1" "GiST-indexed ST_DWithin finds the point" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  x=$(docker exec "$name" psql -U postgres -At -c "SELECT round(ST_X(ST_Transform(geom, 3857))) FROM places")
+  assert_eq "$x" "-5190828" "ST_Transform reaches PROJ's data" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_s3_unreachable_pg_stays_up() {
   local name=t-s3down-${PG_VERSION}
   local vol=${name}-vol
   reset_bucket
   new_volume "$vol"
   docker rm -f "$name" >/dev/null 2>&1 || true
-  run_archiving_pg "$name" "$vol" -e "WAL_DROP_THRESHOLD_MB=999999"
+  run_archiving_pg "$name" "$vol" -e "WAL_DROP_THRESHOLD_MB=999999" -e "PGBACKREST_WATCHER_DEBUG=1"
   wait_for_pg "$name" || { ko t_s3_unreachable_pg_stays_up "no startup"; return; }
   # wait for stanza-create
   sleep 4
 
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); INSERT INTO t SELECT g FROM generate_series(1,1000) g; SELECT pg_switch_wal();" >/dev/null
   sleep 3
+
+  # The watcher runs stanza-create on its first iteration on a fresh volume and
+  # records it; its next run regardless of the bucket's state is an hour away.
+  local stamp_deadline=$(($(date +%s) + 60)) stamped=0
+  while [ "$(date +%s)" -lt "$stamp_deadline" ]; do
+    if docker exec "$name" grep -q '^last_stanza_create_at=[1-9]' /var/lib/postgresql/data/.pgbackrest_backup_state 2>/dev/null; then
+      stamped=1; break
+    fi
+    sleep 1
+  done
+  if [ "$stamped" != 1 ]; then
+    ko t_s3_unreachable_pg_stays_up "watcher did not record its first stanza-create"
+    fail_dump t_s3_unreachable_pg_stays_up "$name"
+    return
+  fi
+  local stanza_create_failures_before
+  stanza_create_failures_before=$(docker logs "$name" 2>&1 | grep -c "pgbackrest-watcher: stanza-create: exited")
 
   log "stopping MinIO to simulate S3 outage"
   docker stop "$MINIO" >/dev/null
@@ -1156,6 +1836,27 @@ t_s3_unreachable_pg_stays_up() {
   done
   if [ "$failed_count" -lt 1 ]; then
     ko t_s3_unreachable_pg_stays_up "pg_stat_archiver.failed_count should grow under S3 outage; got $failed_count"
+    docker start "$MINIO" >/dev/null
+    return
+  fi
+
+  # stanza-create holds the archive lock archive-push needs, for as long as the
+  # bucket keeps it waiting. With the bucket down `pgbackrest info` gives the
+  # watcher no answer, and the watcher leaves stanza-create alone: an iteration
+  # reaches that decision during the outage, and none logs a stanza-create
+  # failure.
+  local waiting_deadline=$(($(date +%s) + 150)) waited=0
+  while [ "$(date +%s)" -lt "$waiting_deadline" ]; do
+    if logs_have "$name" "pgbackrest-watcher: stanza-create: waiting — pgbackrest info gave no answer"; then
+      waited=1; break
+    fi
+    sleep 3
+  done
+  local stanza_create_failures
+  stanza_create_failures=$(docker logs "$name" 2>&1 | grep -c "pgbackrest-watcher: stanza-create: exited")
+  if [ "$waited" != 1 ] || [ "$stanza_create_failures" != "$stanza_create_failures_before" ]; then
+    ko t_s3_unreachable_pg_stays_up "watcher should hold stanza-create back while the bucket is unreachable; held back=${waited}, stanza-create failure lines ${stanza_create_failures_before} before the outage and ${stanza_create_failures} after"
+    fail_dump t_s3_unreachable_pg_stays_up "$name"
     docker start "$MINIO" >/dev/null
     return
   fi
@@ -1206,7 +1907,7 @@ EOF
   run_archiving_pg "$name" "$vol"
   wait_for_pg "$name" || { ko t_queue_max_5gib_trips "initial boot"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int);" >/dev/null
@@ -1228,6 +1929,7 @@ EOF
     -e PGBACKREST_REPO1_S3_URI_STYLE=path \
     -e PGBACKREST_ARCHIVE_PUSH_QUEUE_MAX=128MiB \
     -e WAL_DROP_THRESHOLD_MB=999999 \
+    -e WAL_LAG_GAP_THRESHOLD_SEGMENTS=1000000 \
     -v "$vol:/var/lib/postgresql/data" \
     "$IMAGE" >/dev/null
   wait_for_pg "$name" || { ko t_queue_max_5gib_trips "ro boot"; return; }
@@ -1259,6 +1961,15 @@ EOF
   local alive
   alive=$(docker exec "$name" psql -U postgres -At -c "SELECT 1" 2>/dev/null || echo DEAD)
   assert_eq "$alive" "1" "postgres alive after queue-max trip" || { ko t_queue_max_5gib_trips ""; return; }
+
+  # The drop returns success to Postgres, so the wrapper's own drop paths
+  # never run; with the lag threshold out of reach, the marker can only come
+  # from the wrapper reading pgBackRest's drop warning.
+  if ! docker exec "$name" test -f /var/lib/postgresql/data/.pgbackrest_gap_pending; then
+    ko t_queue_max_5gib_trips ".pgbackrest_gap_pending not written after pgBackRest dropped its queue"
+    fail_dump t_queue_max_5gib_trips "$name"
+    return
+  fi
 
   ok t_queue_max_5gib_trips
   note "$dropped 'archive queue exceeded' WAL drops logged at queue-max=128MiB"
@@ -1348,7 +2059,7 @@ setup_pitr_source() {
   wait_for_pg "$name" >&2 || return 1
   # wait for stanza-create
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   # Wait for the watcher's NEEDS_INITIAL_BACKUP to land BEFORE the manual
@@ -1617,8 +2328,8 @@ t_empty_volume_restore_refuses_when_no_backup() {
     return
   fi
 
-  if ! wait_for_log_line "$name" "restore from source bucket failed"; then
-    ko t_empty_volume_restore_refuses_when_no_backup "expected 'restore from source bucket failed' in logs"
+  if ! wait_for_log_line "$name" "The point-in-time restore couldn't read the archive"; then
+    ko t_empty_volume_restore_refuses_when_no_backup "expected the restore refusal in logs"
     fail_dump t_empty_volume_restore_refuses_when_no_backup "$name"
     return
   fi
@@ -1682,12 +2393,12 @@ t_recovery_target_apostrophe_escaped() {
   #      its own setting.
   local recovery_conf
   recovery_conf=$(docker run --rm -v "$rest_vol:/data" alpine cat /data/conf.d/pgbackrest-recovery.conf 2>/dev/null)
-  if echo "$recovery_conf" | grep -qE "^archive_command"; then
+  if echo "$recovery_conf" | grep -E "^archive_command" >/dev/null; then
     ko t_recovery_target_apostrophe_escaped "apostrophe injection produced a top-level archive_command directive"
     echo "  conf: $recovery_conf"
     return
   fi
-  if ! echo "$recovery_conf" | grep -q "''; archive_command = ''rm"; then
+  if ! echo "$recovery_conf" | grep "''; archive_command = ''rm" >/dev/null; then
     ko t_recovery_target_apostrophe_escaped "apostrophe was not doubled (expected ' → '')"
     echo "  conf: $recovery_conf"
     return
@@ -1751,7 +2462,7 @@ t_pitr_retry_after_failed_staging() {
   # 8+ seconds after `docker run` returns, past the old fixed sleep.
   local deadline=$(($(date +%s) + 30)) found=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs "$rest_name" 2>&1 | grep -q "PITR replay staged (target=$target)"; then
+    if logs_have "$rest_name" "PITR replay staged (target=$target)"; then
       found=1; break
     fi
     sleep 2
@@ -1868,7 +2579,7 @@ wait_for_watcher_backup() {
   local container="$1" want_type="$2" deadline_secs="${3:-60}"
   local deadline=$(($(date +%s) + deadline_secs))
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs "$container" 2>&1 | grep -q "pgbackrest-watcher: backup --type=${want_type} completed"; then
+    if logs_have "$container" "pgbackrest-watcher: backup --type=${want_type} completed"; then
       return 0
     fi
     sleep 2
@@ -1947,13 +2658,18 @@ t_watcher_initial_full() {
   reset_bucket
   new_volume "$vol"
   docker rm -f "$name" >/dev/null 2>&1 || true
-  run_archiving_pg_fast_watcher "$name" "$vol"
+  # Render the template overrides, then keep them out of pgBackRest's JSON.
+  run_archiving_pg_fast_watcher "$name" "$vol" \
+    -e PGBACKREST_BACKUP_PROCESS_MAX=4 \
+    -e PGBACKREST_ARCHIVE_PUSH_PROCESS_MAX=3 \
+    -e PGBACKREST_ARCHIVE_GET_PROCESS_MAX=3 \
+    -e PGBACKREST_RESTORE_PROCESS_MAX=24
   wait_for_pg "$name" || { ko t_watcher_initial_full "no startup"; fail_dump t_watcher_initial_full "$name"; return; }
 
   # Force a WAL switch so the watcher sees ARCHIVED_COUNT > 0 and trips
   # NEEDS_INITIAL_BACKUP. Without traffic it could sit idle indefinitely.
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
@@ -1978,8 +2694,86 @@ t_watcher_initial_full() {
     ko t_watcher_initial_full "expected 1 full in repo, got $fulls"
     return
   fi
+  if ! docker exec -u postgres "$name" bash -e -o pipefail -c '
+    pgbackrest --stanza=main info --output=json | jq empty
+    for setting in backup:4 archive-push:3 archive-get:3 restore:24; do
+      output=$(pgbackrest help "${setting%:*}" process-max)
+      grep -Fx "current: ${setting#*:}" <<<"$output"
+    done
+  '; then
+    ko t_watcher_initial_full "template overrides corrupted JSON or command-specific worker counts"
+    fail_dump t_watcher_initial_full "$name"
+    return
+  fi
   ok t_watcher_initial_full
   note "initial full landed; .pgbackrest_backup_state populated"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
+# The watcher adds --start-fast when a spread backup-start checkpoint could
+# reach pgBackRest's db-timeout (2 x completion_target x checkpoint_timeout,
+# see decide_backup_start_fast), and leaves the decision to the operator when
+# PGBACKREST_START_FAST is set. A bare `-e PGBACKREST_START_FAST` keeps the
+# first container free of any harness-wide value (docker drops a variable
+# named without a value that the harness shell does not export).
+t_backup_start_fast_when_checkpoint_outlasts_db_timeout() {
+  local t=t_backup_start_fast_when_checkpoint_outlasts_db_timeout
+  local name=t-start-fast-${PG_VERSION}
+  local vol=${name}-vol
+  local line="backup start: a spread checkpoint could wait up to 2160s"
+  reset_bucket
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  run_archiving_pg_fast_watcher "$name" "$vol" -e PGBACKREST_START_FAST
+  wait_for_pg "$name" || { ko "$t" "no startup"; fail_dump "$t" "$name"; return; }
+  # 20min x 0.9 x 2 = 2160s > 1800s db-timeout. Reloadable, so no restart.
+  docker exec "$name" psql -U postgres \
+    -c "ALTER SYSTEM SET checkpoint_timeout = '20min';" \
+    -c "SELECT pg_reload_conf();" >/dev/null
+  for _ in $(seq 1 15); do
+    grep -q "stanza-create completed" <<<"$(docker logs "$name" 2>&1)" && break
+    sleep 1
+  done
+  docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
+  if ! wait_for_watcher_backup "$name" full 60; then
+    ko "$t" "watcher did not take an initial full within 60s"
+    fail_dump "$t" "$name"
+    return
+  fi
+  if ! grep -qF "$line" <<<"$(docker logs "$name" 2>&1)"; then
+    ko "$t" "watcher did not switch to --start-fast for checkpoint_timeout=20min"
+    fail_dump "$t" "$name"
+    return
+  fi
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+
+  # Operator's explicit choice: same server settings, no heuristic.
+  reset_bucket
+  new_volume "$vol"
+  run_archiving_pg_fast_watcher "$name" "$vol" -e PGBACKREST_START_FAST=n
+  wait_for_pg "$name" || { ko "$t" "no startup (explicit)"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres \
+    -c "ALTER SYSTEM SET checkpoint_timeout = '20min';" \
+    -c "SELECT pg_reload_conf();" >/dev/null
+  for _ in $(seq 1 15); do
+    grep -q "stanza-create completed" <<<"$(docker logs "$name" 2>&1)" && break
+    sleep 1
+  done
+  docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
+  if ! wait_for_watcher_backup "$name" full 60; then
+    ko "$t" "explicit PGBACKREST_START_FAST=n: no initial full within 60s"
+    fail_dump "$t" "$name"
+    return
+  fi
+  if grep -qF "backup start: a spread checkpoint" <<<"$(docker logs "$name" 2>&1)"; then
+    ko "$t" "watcher overrode an explicit PGBACKREST_START_FAST"
+    fail_dump "$t" "$name"
+    return
+  fi
+  ok "$t"
+  note "--start-fast chosen for checkpoint_timeout=20min; explicit PGBACKREST_START_FAST left alone"
   docker rm -f "$name" >/dev/null
   docker volume rm "$vol" >/dev/null
 }
@@ -1994,7 +2788,7 @@ t_watcher_periodic_full() {
   wait_for_pg "$name" || { ko t_watcher_periodic_full "no startup"; return; }
 
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
@@ -2052,7 +2846,7 @@ t_watcher_periodic_diff() {
   wait_for_pg "$name" || { ko t_watcher_periodic_diff "no startup"; return; }
 
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
@@ -2109,7 +2903,7 @@ t_watcher_gap_recovery_full() {
   wait_for_pg "$name" || { ko t_watcher_gap_recovery_full "no startup"; return; }
 
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
@@ -2136,7 +2930,7 @@ t_watcher_gap_recovery_full() {
     logs=$(docker logs "$name" 2>&1)
     now_diff_count=$(echo "$logs" | grep -c "backup --type=diff completed" || true)
     if [ "$now_diff_count" -gt "$before_diff_count" ] \
-       && echo "$logs" | grep -q "cleared by gap-recovery diff"; then
+       && echo "$logs" | grep "cleared by gap-recovery diff" >/dev/null; then
       hit=1; break
     fi
     sleep 3
@@ -2368,7 +3162,7 @@ t_retention_expires_old_fulls() {
   wait_for_pg "$name" || { ko t_retention_expires_old_fulls "no startup"; return; }
 
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
@@ -2440,19 +3234,17 @@ count_archived_wal_segments() {
     | tail -1 | tr -d ' '
 }
 
-# G1. Failure-driven gap recovery via pg_stat_archiver.failed_count growth.
-# Exercises the failed_count entry condition of the gap-recovery state
-# machine — drives the watcher purely off failed_count rather than touching
-# the marker by hand. The state machine itself touches
-# .pgbackrest_gap_pending as a consequence of detection (that's the
-# "marker" used to remember we're in recovery across iterations), so this
-# test asserts the resulting gap-recovery diff lands and clears state,
-# not that the marker stays absent.
-t_watcher_gap_recovery_failed_count_path() {
-  local name=t-gap-fc-${PG_VERSION}
+# G1. An archive_command failure that loses no WAL takes no backup.
+# archive-push fails for a while (pg_stat_archiver.failed_count grows) with the
+# wrapper's drop threshold out of reach, so Postgres keeps every segment and
+# archives them all once pushes work again. The WAL chain in the bucket stays
+# whole: the watcher follows the failure, takes no diff, never writes
+# .pgbackrest_gap_pending, and folds the failures into its anchor.
+t_watcher_archive_failure_without_wal_loss_takes_no_backup() {
+  local name=t-arch-fail-${PG_VERSION}
   local vol=${name}-vol
-  local user=t-gap-fc-user
-  local pass=t-gap-fc-pass-12345
+  local user=t-arch-fail-user
+  local pass=t-arch-fail-pass-12345
   reset_bucket
   new_volume "$vol"
   docker rm -f "$name" >/dev/null 2>&1 || true
@@ -2466,8 +3258,8 @@ t_watcher_gap_recovery_failed_count_path() {
     mc admin policy attach local readwrite --user ${user} 2>/dev/null || true
   " >/dev/null
 
-  # Threshold absurdly high so the wrapper NEVER drops on its own → no
-  # .pgbackrest_gap_pending marker ever written → the only signal the
+  # Threshold absurdly high so the wrapper NEVER drops on its own: Postgres
+  # keeps every segment it could not archive, and the only signal the
   # watcher has is failed_count growing past last_full_failed_count.
   # archive_timeout=5 so failed_count grows in seconds, not minutes.
   docker run -d --name "$name" --label postgres-ssl-e2e=1 --network "$NET" \
@@ -2485,17 +3277,17 @@ t_watcher_gap_recovery_failed_count_path() {
     -e WAL_BACKUP_GAP_RECOVERY_BACKOFF_SECONDS=10 \
     -v "$vol:/var/lib/postgresql/data" \
     "$IMAGE" >/dev/null
-  wait_for_pg "$name" || { ko t_watcher_gap_recovery_failed_count_path "no startup"; fail_dump t_watcher_gap_recovery_failed_count_path "$name"; return; }
+  wait_for_pg "$name" || { ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "no startup"; fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"; return; }
 
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); SELECT pg_switch_wal();" >/dev/null
-  wait_for_watcher_backup "$name" full 60 || { ko t_watcher_gap_recovery_failed_count_path "no initial full"; fail_dump t_watcher_gap_recovery_failed_count_path "$name"; return; }
+  wait_for_watcher_backup "$name" full 60 || { ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "no initial full"; fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"; return; }
 
   local before_diff_count
-  before_diff_count=$(docker logs "$name" 2>&1 | grep -c "backup --type=diff completed" || true)
+  before_diff_count=$(docker logs "$name" 2>&1 | grep -c "running pgbackrest backup --type=diff" || true)
 
   # Switch the user to read-only → PutObject fails with AccessDenied →
   # archive_command returns non-zero (wrapper threshold not met) → Postgres
@@ -2515,17 +3307,13 @@ t_watcher_gap_recovery_failed_count_path() {
   local failed_count
   failed_count=$(docker exec "$name" psql -U postgres -At -c "SELECT failed_count FROM pg_stat_archiver" 2>/dev/null || echo 0)
   if [ "${failed_count:-0}" -lt 1 ]; then
-    ko t_watcher_gap_recovery_failed_count_path "expected failed_count to grow under disabled user; got $failed_count"
-    fail_dump t_watcher_gap_recovery_failed_count_path "$name"
+    ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "expected failed_count to grow under disabled user; got $failed_count"
+    fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"
     return
   fi
 
-  # Restore write access → archive-push succeeds again → catalog advances
-  # past detection point → state machine takes a diff to re-anchor the
-  # PITR window. (Marker may have been written by the failed_count entry
-  # condition — that's fine; it's the wrapper-threshold marker we're
-  # exercising in the OTHER test, this one exercises the failed_count
-  # entry condition into the same state machine.)
+  # Restore write access → Postgres's retries go through and the catalog
+  # reaches the segment that failed.
   mc "
     mc admin policy detach local readonly --user ${user} 2>/dev/null || true
     mc admin policy attach local readwrite --user ${user} 2>/dev/null || true
@@ -2534,29 +3322,57 @@ t_watcher_gap_recovery_failed_count_path() {
   local deadline=$(($(date +%s) + 60)) hit=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
     docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null 2>&1
-    local now_count
-    now_count=$(docker logs "$name" 2>&1 | grep -c "backup --type=diff completed" || true)
-    if [ "$now_count" -gt "$before_diff_count" ]; then hit=1; break; fi
+    if logs_have "$name" "archive-failure: over"; then hit=1; break; fi
     sleep 3
   done
   if [ "$hit" != "1" ]; then
-    ko t_watcher_gap_recovery_failed_count_path "watcher did not take gap-recovery diff via failed_count path"
-    fail_dump t_watcher_gap_recovery_failed_count_path "$name"
+    ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "watcher never reported the archive failure as over"
+    fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"
     return
   fi
 
-  # last_full_failed_count must have advanced past 0 — otherwise next
-  # iteration would re-trigger immediately. clear_gap_recovery_state
-  # writes this field as part of post-diff cleanup.
+  # Give the watcher two more polls: a backup would have started by now.
+  sleep 12
+  local after_diff_count
+  after_diff_count=$(docker logs "$name" 2>&1 | grep -c "running pgbackrest backup --type=diff" || true)
+  if [ "$after_diff_count" -ne "$before_diff_count" ]; then
+    ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "watcher ran a diff for an archive failure that lost no WAL (diffs before=${before_diff_count}, after=${after_diff_count})"
+    fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"
+    return
+  fi
+  if logs_have "$name" "gap-recovery: entering recovery"; then
+    ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "watcher entered gap recovery although no WAL was dropped"
+    fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"
+    return
+  fi
+  if docker exec "$name" test -f /var/lib/postgresql/data/.pgbackrest_gap_pending; then
+    ko t_watcher_archive_failure_without_wal_loss_takes_no_backup ".pgbackrest_gap_pending written although no WAL was dropped"
+    fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"
+    return
+  fi
+
+  # The failures are folded into the anchor — otherwise every later poll
+  # would follow the same, finished failure again.
   local last_failed_in_state
-  last_failed_in_state=$(docker exec "$name" grep -E "^last_full_failed_count=" /var/lib/postgresql/data/.pgbackrest_backup_state 2>/dev/null | cut -d= -f2)
-  if [ -z "$last_failed_in_state" ] || [ "$last_failed_in_state" = "0" ]; then
-    ko t_watcher_gap_recovery_failed_count_path "last_full_failed_count not advanced (got '$last_failed_in_state'); next poll would re-trigger"
+  last_failed_in_state=$(docker exec "$name" grep -E "^last_full_failed_count=" /var/lib/postgresql/data/.pgbackrest_backup_state 2>/dev/null | tail -1 | cut -d= -f2)
+  if [ -z "$last_failed_in_state" ] || [ "$last_failed_in_state" -lt "$failed_count" ]; then
+    ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "last_full_failed_count not advanced to the failures seen (got '$last_failed_in_state', failed_count was $failed_count)"
+    fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"
     return
   fi
 
-  ok t_watcher_gap_recovery_failed_count_path
-  note "failed_count=${failed_count} → catalog advanced → gap-recovery diff; last_full_failed_count=${last_failed_in_state}"
+  # Every segment Postgres handed off is in the bucket: the catalog max has
+  # reached the last archived WAL.
+  local handoff
+  handoff=$(docker exec "$name" psql -U postgres -At -c "SELECT last_archived_wal FROM pg_stat_archiver" 2>/dev/null)
+  if ! mc "mc find local/${BUCKET}/pgbackrest --name '${handoff}-*' 2>/dev/null" | grep "$handoff" >/dev/null; then
+    ko t_watcher_archive_failure_without_wal_loss_takes_no_backup "last archived WAL ${handoff} is not in the bucket"
+    fail_dump t_watcher_archive_failure_without_wal_loss_takes_no_backup "$name"
+    return
+  fi
+
+  ok t_watcher_archive_failure_without_wal_loss_takes_no_backup
+  note "failed_count=${failed_count} → Postgres archived on retry → no backup, no gap marker; last_full_failed_count=${last_failed_in_state}"
   mc "mc admin user remove local ${user}" >/dev/null 2>&1 || true
   docker rm -f "$name" >/dev/null
   docker volume rm "$vol" >/dev/null
@@ -2592,7 +3408,7 @@ t_watcher_gap_recovery_lsn_lag_path() {
   run_archiving_pg_fast_watcher "$name" "$vol"
   wait_for_pg "$name" || { ko t_watcher_gap_recovery_lsn_lag_path "init boot"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); SELECT pg_switch_wal();" >/dev/null
@@ -2698,7 +3514,7 @@ t_watcher_wal_regression_async_spool_probe() {
   run_archiving_pg_fast_watcher "$name" "$vol"
   wait_for_pg "$name" || { ko t_watcher_wal_regression_async_spool_probe "no startup"; fail_dump t_watcher_wal_regression_async_spool_probe "$name"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); SELECT pg_switch_wal();" >/dev/null
@@ -2779,7 +3595,7 @@ EOF
   # start landing in the log buffer.
   local deadline=$(($(date +%s) + 60)) hit_migrate=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs "$name" 2>&1 | grep -q "wal-regression: migrating archive path"; then
+    if logs_have "$name" "wal-regression: migrating archive path"; then
       hit_migrate=1; break
     fi
     sleep 2
@@ -2799,7 +3615,7 @@ EOF
   # migration log by a few seconds on a loaded CI runner.
   local kick_deadline=$(($(date +%s) + 15)) hit_kick=0
   while [ "$(date +%s)" -lt "$kick_deadline" ]; do
-    if docker logs "$name" 2>&1 | grep -q "archive-migration: kicking async daemon"; then
+    if logs_have "$name" "archive-migration: kicking async daemon"; then
       hit_kick=1; break
     fi
     sleep 1
@@ -2937,7 +3753,7 @@ t_pitr_target_before_retention_window_refuses() {
   wait_for_pg "$src_name" || { ko t_pitr_target_before_retention_window_refuses "src no startup"; return; }
 
   for _ in $(seq 1 15); do
-    docker logs "$src_name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$src_name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$src_name" psql -U postgres -c "CREATE TABLE t(id int); SELECT pg_switch_wal();" >/dev/null
@@ -3037,7 +3853,7 @@ t_retention_expire_cascades_to_wal() {
   wait_for_pg "$name" || { ko t_retention_expire_cascades_to_wal "no startup"; return; }
 
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int);" >/dev/null
@@ -3129,8 +3945,8 @@ t_empty_volume_restore_refuses_on_bad_creds() {
     ko t_empty_volume_restore_refuses_on_bad_creds "wrapper exited 0; expected non-zero refusal"
     return
   fi
-  if ! wait_for_log_line "$rest_name" "restore from source bucket failed"; then
-    ko t_empty_volume_restore_refuses_on_bad_creds "expected 'restore from source bucket failed' in logs"
+  if ! wait_for_log_line "$rest_name" "The point-in-time restore couldn't read the archive"; then
+    ko t_empty_volume_restore_refuses_on_bad_creds "expected the restore refusal in logs"
     fail_dump t_empty_volume_restore_refuses_on_bad_creds "$rest_name"
     return
   fi
@@ -3163,7 +3979,7 @@ t_volume_wipe_same_bucket_preserves_both() {
   run_archiving_pg_fast_watcher "$name" "$vol"
   wait_for_pg "$name" || { ko t_volume_wipe_same_bucket_preserves_both "A no startup"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); INSERT INTO t VALUES (1); SELECT pg_switch_wal();" >/dev/null
@@ -3186,7 +4002,7 @@ t_volume_wipe_same_bucket_preserves_both() {
   run_archiving_pg_fast_watcher "$name" "$vol"
   wait_for_pg "$name" || { ko t_volume_wipe_same_bucket_preserves_both "C no startup"; fail_dump t_volume_wipe_same_bucket_preserves_both "$name"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE u(id int); INSERT INTO u VALUES (1); SELECT pg_switch_wal();" >/dev/null
@@ -3278,7 +4094,7 @@ seed_upgraded_volume() {
   # Wait for the stanza before generating WAL: archive-push against a repo with
   # no stanza fails, and this test has no business exercising that race.
   for _ in $(seq 1 20); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c \
@@ -3351,7 +4167,7 @@ assert_reanchored_end_state() {
   # an idle cluster only produces a segment per archive_timeout.
   local deadline=$(($(date +%s) + 150)) got_full=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs "$name" 2>&1 | grep -q "pgbackrest-watcher: backup --type=full completed"; then
+    if logs_have "$name" "pgbackrest-watcher: backup --type=full completed"; then
       got_full=1; break
     fi
     docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null 2>&1
@@ -3433,7 +4249,7 @@ t_upgrade_archive_reanchors_to_new_cluster_path() {
     return
   fi
   for _ in $(seq 1 20); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
 
@@ -3640,7 +4456,7 @@ t_reanchor_backfills_missing_anchor() {
     fail_dump "${FUNCNAME[0]}" "$name"
     return
   fi
-  if docker logs "$name" 2>&1 | grep -q "cluster re-identified"; then
+  if logs_have "$name" "cluster re-identified"; then
     ko "${FUNCNAME[0]}" "a missing anchor was treated as a re-identified cluster"
     fail_dump "${FUNCNAME[0]}" "$name"
     return
@@ -3994,7 +4810,7 @@ t_legacy_wal_regression_state_fields_migrate() {
     return
   fi
   for _ in $(seq 1 20); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); SELECT pg_switch_wal();" >/dev/null
@@ -4116,7 +4932,7 @@ t_restore_change_target_after_promote_noop() {
 
   # No new restore: PG_VERSION already exists, restore_from_pgbackrest_if_empty_volume
   # bails on the populated-volume check.
-  if docker logs "$rest_name" 2>&1 | grep -q "restoring from source bucket"; then
+  if logs_have "$rest_name" "restoring from source bucket"; then
     ko t_restore_change_target_after_promote_noop "wrapper attempted a second restore on populated volume"
     fail_dump t_restore_change_target_after_promote_noop "$rest_name"
     return
@@ -4198,7 +5014,7 @@ t_restore_then_wipe_volume_redoes_restore() {
   # seconds beyond wait_for_pg under suite-load on slow runners.
   local deadline=$(($(date +%s) + 30)) hit=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs "$rest_name" 2>&1 | grep -q "restoring from source bucket"; then
+    if logs_have "$rest_name" "restoring from source bucket"; then
       hit=1; break
     fi
     sleep 1
@@ -4455,7 +5271,7 @@ t_recovery_conf_persists_across_restart_mid_replay() {
   run_archiving_pg "$src_name" "$src_vol" -e "WAL_HEARTBEAT_DISABLED=1"
   wait_for_pg "$src_name" || { ko t_recovery_conf_persists_across_restart_mid_replay "source did not start"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$src_name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$src_name" "stanza-create completed" && break
     sleep 1
   done
   wait_for_watcher_backup "$src_name" full 60 || {
@@ -4556,7 +5372,7 @@ t_recovery_conf_persists_across_restart_mid_replay() {
   # not at consistent-state.
   local caught=0 i
   for i in $(seq 1 600); do
-    if docker logs "$rest_name" 2>&1 | grep -q "archive-get command begin"; then
+    if logs_have "$rest_name" "archive-get command begin"; then
       caught=1
       break
     fi
@@ -4716,9 +5532,9 @@ t_pitr_target_xid_routes_xid_through_stack() {
   while [ "$(date +%s)" -lt "$deadline" ]; do
     local logs
     logs=$(docker logs "$rest_name" 2>&1)
-    echo "$logs" | grep -q "using recovery_target_xid=${target_xid}" && saw_wrapper=1
-    echo "$logs" | grep -qE "pgbackrest .*--type=xid"               && saw_pgbackrest=1
-    echo "$logs" | grep -qE "starting point-in-time recovery to XID ${target_xid}" && saw_postgres=1
+    echo "$logs" | grep "using recovery_target_xid=${target_xid}" >/dev/null && saw_wrapper=1
+    echo "$logs" | grep -E "pgbackrest .*--type=xid" >/dev/null               && saw_pgbackrest=1
+    echo "$logs" | grep -E "starting point-in-time recovery to XID ${target_xid}" >/dev/null && saw_postgres=1
     [ "$saw_wrapper" = 1 ] && [ "$saw_pgbackrest" = 1 ] && [ "$saw_postgres" = 1 ] && break
     sleep 2
   done
@@ -4750,7 +5566,7 @@ t_pitr_target_xid_routes_xid_through_stack() {
     ko t_pitr_target_xid_routes_xid_through_stack "postgresql.auto.conf missing or unreadable"
     return
   fi
-  if ! echo "$auto_conf" | grep -qE "^recovery_target_xid = '${target_xid}'$"; then
+  if ! echo "$auto_conf" | grep -E "^recovery_target_xid = '${target_xid}'$" >/dev/null; then
     ko t_pitr_target_xid_routes_xid_through_stack "auto.conf missing 'recovery_target_xid = ${target_xid}'"
     echo "  auto.conf:"
     echo "$auto_conf" | sed 's/^/    /'
@@ -4759,7 +5575,7 @@ t_pitr_target_xid_routes_xid_through_stack() {
   # The time path's recovery_target_time MUST NOT also be present —
   # both knobs in auto.conf is undefined behavior in postgres and would
   # mean the wrapper failed to suppress _TIME when _XID was set.
-  if echo "$auto_conf" | grep -qE "^recovery_target_time = "; then
+  if echo "$auto_conf" | grep -E "^recovery_target_time = " >/dev/null; then
     ko t_pitr_target_xid_routes_xid_through_stack "auto.conf carries both recovery_target_xid AND recovery_target_time — wrapper did not suppress _TIME"
     return
   fi
@@ -4793,7 +5609,7 @@ t_pitr_missing_wal_segment_fatals() {
   run_archiving_pg "$src_name" "$src_vol"
   wait_for_pg "$src_name" || { ko t_pitr_missing_wal_segment_fatals "src no startup"; fail_dump t_pitr_missing_wal_segment_fatals "$src_name"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$src_name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$src_name" "stanza-create completed" && break
     sleep 1
   done
 
@@ -4888,7 +5704,7 @@ t_pitr_missing_wal_segment_fatals() {
   # WAL. Wait up to 180s; archive-get retries a few times before giving up.
   local deadline=$(($(date +%s) + 180)) found=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs "$rest_name" 2>&1 | grep -qE "(WAL file .* missing|archive-get.*FATAL|recovery ended before configured recovery target was reached|requested WAL segment.*has already been removed)"; then
+    if logs_have "$rest_name" -E "(WAL file .* missing|archive-get.*FATAL|recovery ended before configured recovery target was reached|requested WAL segment.*has already been removed)"; then
       found=1; break
     fi
     sleep 5
@@ -4936,7 +5752,7 @@ t_lifecycle_enable_disable_reenable() {
   run_archiving_pg_fast_watcher "$name" "$vol"
   wait_for_pg "$name" || { ko t_lifecycle_enable_disable_reenable "phase1 startup"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); INSERT INTO t VALUES (1); SELECT pg_switch_wal();" >/dev/null
@@ -4976,7 +5792,7 @@ t_lifecycle_enable_disable_reenable() {
     || { ko t_lifecycle_enable_disable_reenable ""; return; }
 
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "INSERT INTO t VALUES (3); SELECT pg_switch_wal();" >/dev/null
@@ -5210,6 +6026,235 @@ t_chain_restore_r1_to_r2() {
   docker volume rm "$src_vol" "$r1_vol" "$r2_vol" >/dev/null
 }
 
+# Every object key under a repo path, sorted — the "nothing at the old path was
+# deleted" measurement (a before/after subset check, since archive-push may
+# still add WAL there before the migration moves it away).
+bucket_object_keys_under() {
+  mc "mc find local/${BUCKET}${1} 2>/dev/null" | sort
+}
+
+# Half-created stanza self-heal. pgBackRest's stanza-create writes archive.info
+# first and backup.info second (src/command/stanza/create.c); interrupted in
+# between, it leaves archive.info with no backup.info and every later
+# stanza-create fails with "[055]: archive.info exists but backup.info is
+# missing on repo1". archive-push keeps working but no backup can ever be
+# taken. This forges that repo state on a stopped service (plus the symmetric
+# "backup.info exists but archive.info is missing"), reboots it on the same
+# volume, and asserts the watcher:
+#   - logs the ERROR line itself, not just the "command begin" preamble;
+#   - waits out the confirm window before acting (persistence gate);
+#   - moves archiving to <old path>-<epoch> and lands a full there;
+#   - leaves every object at the old path in place.
+# The bootstrap stanza-create loop in wrapper.sh follows the marker, so it
+# converges at the new path instead of retrying the old one forever.
+#
+# $1 = which info file the forged repo is missing: "backup.info" or
+# "archive.info".
+run_half_created_stanza_case() {
+  local missing="$1" test_name="$2"
+  local name="t-half-stanza-${missing%%.*}-${PG_VERSION}"
+  local vol=${name}-vol
+  local confirm=15
+  reset_bucket
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+
+  run_archiving_pg_fast_watcher "$name" "$vol"
+  wait_for_pg "$name" || { ko "$test_name" "no startup"; fail_dump "$test_name" "$name"; return; }
+  wait_for_log_line "$name" "stanza-create completed" 30 \
+    || { ko "$test_name" "bootstrap stanza-create did not complete"; fail_dump "$test_name" "$name"; return; }
+  docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); SELECT pg_switch_wal();" >/dev/null
+  wait_for_watcher_backup "$name" full 90 \
+    || { ko "$test_name" "no initial full"; fail_dump "$test_name" "$name"; return; }
+
+  local orig_path
+  orig_path=$(docker exec "$name" cat /var/lib/postgresql/data/.pgbackrest_repo_path)
+  stop_pg_clean "$name"
+
+  # Forge the half-created stanza. backup.info missing: drop the whole
+  # backup/main prefix — the exact production shape (archive.info + WAL, no
+  # backup.info, no backups). archive.info missing: drop only the two info
+  # files, keeping WAL and the backup set.
+  if [ "$missing" = "backup.info" ]; then
+    mc "mc rm -r --force local/${BUCKET}${orig_path}/backup/main" >/dev/null 2>&1
+  else
+    mc "mc rm --force local/${BUCKET}${orig_path}/archive/main/archive.info local/${BUCKET}${orig_path}/archive/main/archive.info.copy" >/dev/null 2>&1
+  fi
+  local remaining_info
+  remaining_info=$(mc "mc find local/${BUCKET}${orig_path} --name '${missing}*' 2>/dev/null" | wc -l | tr -d ' ')
+  if [ "$remaining_info" != "0" ]; then
+    ko "$test_name" "could not forge the half-created stanza (${remaining_info} ${missing}* objects left)"
+    return
+  fi
+  # Fresh watcher state, as on the affected services (no full ever recorded).
+  docker run --rm -v "$vol:/v" alpine rm -f /v/.pgbackrest_backup_state >/dev/null 2>&1
+
+  local keys_before
+  keys_before=$(bucket_object_keys_under "$orig_path")
+
+  run_archiving_pg_fast_watcher "$name" "$vol" \
+    -e "WAL_BACKUP_HALF_STANZA_CONFIRM_SECONDS=${confirm}"
+  wait_for_pg "$name" || { ko "$test_name" "no restart"; fail_dump "$test_name" "$name"; return; }
+
+  # Observability: the stanza-create failure line carries the ERROR text.
+  local want_error
+  if [ "$missing" = "backup.info" ]; then
+    want_error="archive.info exists but backup.info is missing on repo1"
+  else
+    want_error="backup.info exists but archive.info is missing on repo1"
+  fi
+  wait_for_log_line "$name" "pgbackrest-watcher: stanza-create: exited rc=55;.*${want_error}" 60 \
+    || { ko "$test_name" "watcher's stanza-create log line lacks the ERROR text"; fail_dump "$test_name" "$name"; return; }
+  wait_for_log_line "$name" "half-created stanza: ${missing}-missing at ${orig_path}; re-checking" 30 \
+    || { ko "$test_name" "first sighting not recorded"; fail_dump "$test_name" "$name"; return; }
+
+  local deadline=$(($(date +%s) + 120)) migrated=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if logs_have "$name" "half-created-stanza: migrating archive path"; then
+      migrated=1; break
+    fi
+    docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null 2>&1
+    sleep 2
+  done
+  if [ "$migrated" != 1 ]; then
+    ko "$test_name" "watcher did not migrate off the half-created stanza"
+    fail_dump "$test_name" "$name"
+    return
+  fi
+
+  # Persistence gate: acted only once the sighting was at least $confirm old.
+  local age
+  age=$(docker logs "$name" 2>&1 | grep -o "persisted for [0-9]*s" | head -1 | grep -o "[0-9]*")
+  if [ -z "$age" ] || [ "$age" -lt "$confirm" ]; then
+    ko "$test_name" "migration fired before the confirm window (age='${age}', window=${confirm}s)"
+    fail_dump "$test_name" "$name"
+    return
+  fi
+
+  local new_path
+  new_path=$(docker exec "$name" cat /var/lib/postgresql/data/.pgbackrest_repo_path)
+  case "$new_path" in
+    "${orig_path}-"[0-9]*) ;;
+    *)
+      ko "$test_name" "marker did not move to an epoch-suffixed path; orig=${orig_path}, new=${new_path}"
+      fail_dump "$test_name" "$name"
+      return ;;
+  esac
+
+  local full_deadline=$(($(date +%s) + 120)) full_hit=0
+  while [ "$(date +%s)" -lt "$full_deadline" ]; do
+    if logs_have "$name" "pgbackrest-watcher: backup --type=full completed"; then
+      full_hit=1; break
+    fi
+    docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null 2>&1
+    sleep 3
+  done
+  if [ "$full_hit" != 1 ]; then
+    ko "$test_name" "no full at the fresh path after the migration"
+    fail_dump "$test_name" "$name"
+    return
+  fi
+  local new_fulls
+  new_fulls=$(count_backups_at_path "$name" full "$new_path")
+  if [ "${new_fulls:-0}" -lt 1 ]; then
+    ko "$test_name" "pgbackrest info at ${new_path} shows no full (got '${new_fulls}')"
+    fail_dump "$test_name" "$name"
+    return
+  fi
+
+  # Non-destructive: every object that was at the old path is still there.
+  local keys_after missing_keys
+  keys_after=$(bucket_object_keys_under "$orig_path")
+  missing_keys=$(comm -23 <(printf '%s\n' "$keys_before") <(printf '%s\n' "$keys_after") | grep -c . || true)
+  if [ "$missing_keys" != "0" ]; then
+    ko "$test_name" "${missing_keys} object(s) disappeared from the old path ${orig_path}"
+    fail_dump "$test_name" "$name"
+    return
+  fi
+
+  # The boot-time stanza-create loop follows the marker and succeeds at the
+  # new path (it retries every 30s).
+  wait_for_log_line "$name" "pgbackrest: stanza-create completed" 45 \
+    || { ko "$test_name" "bootstrap stanza-create loop never converged after the migration"; fail_dump "$test_name" "$name"; return; }
+
+  ok "$test_name"
+  note "${missing} missing at ${orig_path} → migrated after ${age}s to ${new_path}; full landed there; old path untouched"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
+t_watcher_heals_half_created_stanza() {
+  run_half_created_stanza_case backup.info t_watcher_heals_half_created_stanza
+}
+
+t_watcher_heals_stanza_missing_archive_info() {
+  run_half_created_stanza_case archive.info t_watcher_heals_stanza_missing_archive_info
+}
+
+# The watcher's periodic stanza-create. On a whole stanza the watcher runs
+# stanza-create once per WAL_BACKUP_STANZA_CREATE_INTERVAL_SECONDS, for the one
+# repair `pgbackrest info` cannot ask for: a missing .info/.info.copy twin.
+# info loads the surviving file and reports the stanza ok. This removes both
+# .info.copy files from a stanza with a full on it and asserts info still
+# reports ok and the watcher puts both files back.
+t_watcher_restores_missing_info_copy() {
+  local t=t_watcher_restores_missing_info_copy
+  local name=t-info-copy-${PG_VERSION}
+  local vol=${name}-vol
+  reset_bucket
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+
+  run_archiving_pg_fast_watcher "$name" "$vol" \
+    -e "WAL_BACKUP_STANZA_CREATE_INTERVAL_SECONDS=20"
+  wait_for_pg "$name" || { ko "$t" "no startup"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -c "CREATE TABLE t(id int); SELECT pg_switch_wal();" >/dev/null
+  # A full on record means the stanza exists, whichever of the boot-time loop
+  # and the watcher created it. 150s covers a first full that fails once and
+  # is retried.
+  wait_for_watcher_backup "$name" full 150 \
+    || { ko "$t" "no initial full"; fail_dump "$t" "$name"; return; }
+
+  local repo_path
+  repo_path=$(docker exec "$name" cat /var/lib/postgresql/data/.pgbackrest_repo_path)
+  mc "mc rm --force local/${BUCKET}${repo_path}/archive/main/archive.info.copy local/${BUCKET}${repo_path}/backup/main/backup.info.copy" >/dev/null 2>&1
+  local copies
+  copies=$(mc "mc find local/${BUCKET}${repo_path} --name '*.info.copy' 2>/dev/null" | wc -l | tr -d ' ')
+
+  local status_code
+  status_code=$(docker exec -u postgres "$name" bash -c "
+    export PGBACKREST_REPO1_S3_BUCKET=\"\$WAL_ARCHIVE_BUCKET\"
+    export PGBACKREST_REPO1_S3_KEY=\"\$WAL_ARCHIVE_KEY\"
+    export PGBACKREST_REPO1_S3_KEY_SECRET=\"\$WAL_ARCHIVE_SECRET\"
+    export PGBACKREST_REPO1_S3_REGION=\"\$WAL_ARCHIVE_REGION\"
+    export PGBACKREST_REPO1_S3_ENDPOINT=\"\$WAL_ARCHIVE_ENDPOINT\"
+    export PGBACKREST_REPO1_PATH=\"$repo_path\"
+    pgbackrest --stanza=main --repo=1 info --output=json 2>/dev/null | jq -r '.[0].status.code'
+  " 2>/dev/null | tail -1)
+  if [ "$status_code" != "0" ]; then
+    ko "$t" "pgbackrest info should report the stanza ok with a surviving .info of each pair; got status code '${status_code}' (.info.copy objects right after the removal: ${copies})"
+    fail_dump "$t" "$name"
+    return
+  fi
+
+  local deadline=$(($(date +%s) + 90))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    copies=$(mc "mc find local/${BUCKET}${repo_path} --name '*.info.copy' 2>/dev/null" | wc -l | tr -d ' ')
+    [ "$copies" = "2" ] && break
+    sleep 3
+  done
+  if [ "$copies" != "2" ]; then
+    ko "$t" "watcher did not restore archive.info.copy and backup.info.copy (${copies} of 2 present)"
+    fail_dump "$t" "$name"
+    return
+  fi
+
+  ok "$t"
+  note "both .info.copy removed at ${repo_path}; info still reported ok; the periodic stanza-create restored them"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 # M2. Catalog-verify self-heal. local state can carry last_full_at while S3
 # has lost the full (catalog wiped, redeploy that dropped the bucket, restore
 # from before the full). NEEDS_INITIAL_BACKUP only fires on empty state, so
@@ -5251,7 +6296,7 @@ t_catalog_verify_deadlock_selfheals() {
   # Wait for the rc=1 self-heal log line (proves the catalog-verify path fired).
   local deadline=$(($(date +%s) + 60)) got_clear=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    docker logs "$name" 2>&1 | grep -q "clearing last_full_at to trigger new full" \
+    logs_have "$name" "clearing last_full_at to trigger new full" \
       && { got_clear=1; break; }
     sleep 2
   done
@@ -5289,7 +6334,7 @@ t_gap_marker_suppresses_catalog_verify_full() {
     -e WAL_BACKUP_CATALOG_VERIFY_INTERVAL_SECONDS=5
   wait_for_pg "$name" || { ko t_gap_marker_suppresses_catalog_verify_full "startup"; return; }
   for _ in $(seq 1 15); do
-    docker logs "$name" 2>&1 | grep -q "stanza-create completed" && break
+    logs_have "$name" "stanza-create completed" && break
     sleep 1
   done
   docker exec "$name" psql -U postgres -c "SELECT pg_switch_wal();" >/dev/null
@@ -5348,7 +6393,7 @@ t_stanza_create_timeout_sentinel_absent_on_success() {
   # initdb + first-boot SQL can stretch this on a busy host).
   local deadline=$(($(date +%s) + 60)) hit=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs "$name" 2>&1 | grep -q "stanza-create completed"; then hit=1; break; fi
+    if logs_have "$name" "stanza-create completed"; then hit=1; break; fi
     sleep 1
   done
   if [ "$hit" != "1" ]; then
@@ -5495,6 +6540,15 @@ t_log_to_stdout_moves_server_stream() {
 
 ALL_TESTS=(
   t_vanilla_boot
+  t_ssl_public_proxy_verify_full
+  t_ssl_proxy_attached_later_keeps_ca
+  t_ssl_legacy_certificate_resigned_under_same_ca
+  t_ssl_renewal_keeps_ca_until_ca_expires
+  t_ssl_bad_extra_sans_never_stop_boot
+  t_ssl_reinit_keeps_ca
+  t_ssl_restored_database_names_public_proxy
+  t_ssl_rsa_server_key_reissued_as_p384
+  t_ssl_hybrid_key_exchange
   t_log_to_stdout_moves_server_stream
   t_runtime_lock_blocks_overlapping_boot
   t_unasked_clean_exit_is_nonzero
@@ -5507,6 +6561,8 @@ ALL_TESTS=(
   t_archiving_boot
   t_archiving_boot_survives_pghostaddr
   t_alter_system_survives_restart
+  t_pgaudit_preloaded_by_image
+  t_postgis_create_extension
   t_s3_unreachable_pg_stays_up
   t_queue_max_5gib_trips
   t_wrapper_drop_on_bad_creds
@@ -5517,13 +6573,14 @@ ALL_TESTS=(
   t_pitr_retry_after_failed_staging
   t_disable_cleanup
   t_watcher_initial_full
+  t_backup_start_fast_when_checkpoint_outlasts_db_timeout
   t_watcher_periodic_full
   t_watcher_periodic_diff
   t_watcher_gap_recovery_full
   t_dual_repo_archives_to_own_bucket
   t_empty_volume_restore_from_s3
   t_retention_expires_old_fulls
-  t_watcher_gap_recovery_failed_count_path
+  t_watcher_archive_failure_without_wal_loss_takes_no_backup
   t_watcher_gap_recovery_lsn_lag_path
   t_watcher_wal_regression_async_spool_probe
   t_pitr_target_before_retention_window_refuses
@@ -5551,6 +6608,9 @@ ALL_TESTS=(
   t_chain_restore_r1_to_r2
   # audit follow-ups (M1/L4/L7 — see plan ok-fix-all-of-cheerful-wolf.md)
   t_catalog_verify_deadlock_selfheals
+  t_watcher_heals_half_created_stanza
+  t_watcher_heals_stanza_missing_archive_info
+  t_watcher_restores_missing_info_copy
   t_gap_marker_suppresses_catalog_verify_full
   t_stanza_create_timeout_sentinel_absent_on_success
   t_invalid_bucket_sentinel_cleared_on_disable
