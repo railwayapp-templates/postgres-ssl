@@ -34,6 +34,8 @@ FROM postgres:${POSTGRES_VERSION}-${DEBIAN_RELEASE}
 # pool, the daily rebuild fails loudly - a human decides, never a nightly
 # accident.
 ARG PGVECTOR_PKG_VERSION=0.8.*
+# PostGIS is pinned at its minor the same way.
+ARG POSTGIS_PKG_VERSION=3.7.*
 # pgaudit is deliberately NOT version-pinned. Upstream keeps one release
 # branch per Postgres major (1.5 for 13, 1.6 for 14, 1.7 for 15, 16.x for
 # 16, 17.x for 17, ...) and pgdg's postgresql-<major>-pgaudit package only
@@ -47,7 +49,7 @@ ARG PGVECTOR_PKG_VERSION=0.8.*
 # any other way, and preloaded with pgaudit.log unset it is inert, so
 # CREATE EXTENSION pgaudit simply works (see README "Extensions").
 
-# Install OpenSSL, sudo, pgvector, pgaudit, pgbackrest, tini (PID 1, see ENTRYPOINT
+# Install OpenSSL, sudo, pgvector, PostGIS, pgaudit, pgbackrest, tini (PID 1, see ENTRYPOINT
 # below), and ca-certificates (needed
 # so pgbackrest can verify the TLS cert of the S3 endpoint — postgres base
 # image disables apt Recommends, so ca-certificates isn't pulled implicitly)
@@ -60,10 +62,21 @@ ARG PKG_REFRESH=none
 # the bundled Postgres minor — PGDG always carries the major's newest minor,
 # so an unheld upgrade can make the image bundle a newer server than the
 # minor tag it publishes under. Everything else upgrades freely.
+# The extension packages are the newest ones the held server accepts: PGDG
+# ties an extension build to the minor it was compiled for when that minor
+# changes what extensions link against, so on an older minor tag the newest
+# package is not installable and the one before it is the right build.
+COPY --chmod=755 apt-newest-installable.sh /usr/local/bin/apt-newest-installable.sh
+COPY --chmod=755 postgis-newest-loadable.sh /usr/local/bin/postgis-newest-loadable.sh
 RUN echo "refresh key: ${PKG_REFRESH}" \
     && apt-mark hold postgresql-17 postgresql-client-17 \
     && apt-get update && apt-get upgrade -y \
-    && apt-get install -y openssl sudo ca-certificates jq pgbackrest tini "postgresql-17-pgvector=${PGVECTOR_PKG_VERSION}" postgresql-17-pgaudit \
+    && PGVECTOR_PKG="postgresql-17-pgvector=$(apt-newest-installable.sh postgresql-17-pgvector "${PGVECTOR_PKG_VERSION}")" \
+    && PGAUDIT_PKG="postgresql-17-pgaudit=$(apt-newest-installable.sh postgresql-17-pgaudit)" \
+    && echo "extension packages: ${PGVECTOR_PKG} ${PGAUDIT_PKG}" \
+    && apt-get install -y openssl sudo ca-certificates jq pgbackrest tini "${PGVECTOR_PKG}" "${PGAUDIT_PKG}" \
+    && POSTGIS_VERSION="$(postgis-newest-loadable.sh 17 "${POSTGIS_PKG_VERSION}")" \
+    && echo "postgis: postgresql-17-postgis-3=${POSTGIS_VERSION}" \
     && apt-mark unhold postgresql-17 postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/*
 
