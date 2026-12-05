@@ -22,15 +22,152 @@ The Dockerfiles contained in this repository start with the official Postgres
 image as base. Then the `init-ssl.sh` script is copied into the
 `docker-entrypoint-initdb.d/` directory to be executed upon initialization.
 
-### Certificate expiry
+### Certificates
 
-By default, the cert expiry is set to 820 days. You can control this by
-configuring the `SSL_CERT_DAYS` environment variable as needed.
+On first boot `init-ssl.sh` creates a certificate authority (`root.crt`,
+`root.key`) and a server certificate signed by it (`server.crt`,
+`server.key`) in `/var/lib/postgresql/data/certs`, and turns `ssl` on.
+`wrapper.sh` runs the same script on every boot to keep them right.
+
+The server certificate names every hostname the service is reached by:
+
+| Name | Source |
+| --- | --- |
+| `localhost` | always |
+| the private domain | `RAILWAY_PRIVATE_DOMAIN` |
+| the public TCP proxy domain | `RAILWAY_TCP_PROXY_DOMAIN` |
+| anything else | `SSL_CERT_EXTRA_SANS`, comma- or space-separated hostnames or IP addresses |
+
+The TCP proxy forwards bytes without touching them, so a client on the public
+internet ends its TLS session at Postgres and sees this certificate. With the
+proxy domain in it, `sslmode=verify-full` works through the public URL.
+
+An entry in `SSL_CERT_EXTRA_SANS` that is not a hostname or an IP address is
+skipped with a warning in the log. It never stops the database.
 
 ### Certificate renewal
 
-When a redeploy or restart is done the certificates expiry is checked, if it has
-expired or will expire in 30 days a new certificate is automatically generated.
+On every boot the server certificate is issued again when it:
+
+- expires within 30 days,
+- does not name the hostnames above (a TCP proxy was attached, removed or
+  replaced, or `SSL_CERT_EXTRA_SANS` changed), or
+- was issued by an older version of this image, which marked it as a CA.
+  Strict verifiers such as rustls refuse that in a server certificate.
+
+Attaching a TCP proxy redeploys the service, so the proxy domain is in the
+certificate from the first boot that has a proxy.
+
+**The CA is kept.** A new server certificate is signed by the CA already on
+the volume, so a client that holds `root.crt` keeps verifying the server
+across renewals and hostname changes. The CA itself is replaced only when it
+is missing, damaged, or within 30 days of its own expiry; the log then says
+`generating a NEW CA`, and clients need the new `root.crt`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SSL_CERT_DAYS` | `820` | lifetime of the server certificate |
+| `SSL_CA_DAYS` | `3650` | lifetime of a CA created from now on; never shorter than `SSL_CERT_DAYS` |
+
+A CA created by an older version of this image has the lifetime it was
+created with (`SSL_CERT_DAYS` at the time). It is replaced when it reaches
+its last 30 days.
+
+### Verifying the server
+
+`sslmode=require` encrypts the connection and accepts any certificate.
+`sslmode=verify-full` also checks that the certificate is signed by a CA the
+client trusts and names the host it dialed. For that the client needs this
+database's `root.crt`. It is public: it holds no secret.
+
+Get it one of these ways:
+
+- From a shell in the container (`railway ssh`):
+  `cat /var/lib/postgresql/data/certs/root.crt`
+- Over SQL, as the superuser:
+  `SELECT pg_read_file('/var/lib/postgresql/data/certs/root.crt');`
+- From the server itself, which sends its CA in the TLS handshake:
+
+  ```
+  openssl s_client -starttls postgres -connect <host>:<port> -showcerts </dev/null
+  ```
+
+  The last certificate printed is the CA. A copy fetched this way is only as
+  trustworthy as the network it crossed, so check it against the deploy logs
+  before trusting it. Every boot logs the CA's fingerprint:
+
+  ```
+  init-ssl: CA certificate /var/lib/postgresql/data/certs/root.crt sha256 fingerprint 4A:21:...
+  ```
+
+  ```
+  openssl x509 -noout -fingerprint -sha256 -in root.crt
+  ```
+
+Then connect with it:
+
+```
+psql "postgresql://postgres:<password>@<proxy domain>:<proxy port>/railway?sslmode=verify-full&sslrootcert=root.crt"
+```
+
+A database restored from a pgBackRest backup gets its own CA on first boot:
+the backup holds the data directory, not `certs/`.
+
+### Post-quantum key exchange
+
+Traffic recorded today can be decrypted later by whoever breaks its key
+exchange, and a quantum computer breaks every classical one. On PostgreSQL 18
+and newer the image offers the hybrid groups first:
+
+```
+ssl_groups = 'X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1'
+```
+
+- A client that supports a hybrid group gets it (libpq and other clients
+  built on OpenSSL 3.5 or newer, for instance), also when its first key share
+  is a classical one. `SecP384r1MLKEM1024` (P-384 + ML-KEM-1024) is the pair
+  NSA's CNSA 2.0 sizes call for.
+- A classical client gets `X25519`, `secp384r1` (CNSA 1.0) or `prime256v1`,
+  whichever it offers. Nothing a client could use before is removed.
+- A database created by an older image gets the line on its next boot.
+
+Check what a connection negotiated, from a machine with OpenSSL 3.5 or newer:
+
+```
+openssl s_client -starttls postgres -connect <host>:<port> </dev/null 2>/dev/null | grep 'Negotiated TLS1.3 group'
+```
+
+`SSL_GROUPS` replaces the list; `SSL_GROUPS=X25519:prime256v1` is the previous
+behaviour. A value the image's OpenSSL does not accept is ignored with a
+warning, and so is one with a `?name` or `-name` entry: either can leave the
+server with no group, and then every TLS connection fails. An `ssl_groups`
+line of your own in `postgresql.conf` (or `ssl_ecdh_curve`, its older name), or
+`ALTER SYSTEM SET ssl_groups`, takes precedence.
+
+PostgreSQL 17 and older cannot offer a hybrid: `ssl_ecdh_curve` takes one
+elliptic curve. They keep `prime256v1` unless `SSL_GROUPS` names one curve:
+`SSL_GROUPS=secp384r1` sets `ssl_ecdh_curve = 'secp384r1'` (CNSA 1.0). It is
+not the default because a client that does not offer P-384 is then refused.
+A name that is not an elliptic curve under its OpenSSL name (`X25519`, a
+hybrid group, `P-384`) is ignored with a warning: Postgres would not start on
+it.
+
+### Certificate keys
+
+Keys are ECDSA P-384 and signatures SHA-384, as NSA's CNSA 1.0 asks
+(RSA-2048 and SHA-256 fall short of it). A database created by an older
+image keeps its RSA CA, so the `root.crt` clients already hold keeps
+working; its server certificate is re-issued with a P-384 key, signed by that
+CA, on the next boot. A new CA, from a new database or one whose CA expired,
+is P-384.
+
+A TLS 1.2 client must offer P-384 among its curves to accept a P-384
+certificate. Every common driver does; one limited to P-256 on TLS 1.2 is
+refused and needs TLS 1.3 or P-384 enabled.
+
+Post-quantum signatures (ML-DSA) only matter against a quantum computer that
+exists while the connection is made, and Postgres clients do not support
+them yet.
 
 ### Server log stream
 
@@ -47,8 +184,10 @@ levels on the one stream, so this trades per-line severity for a log view
 where an error is an error. Unset — or any other value — keeps the upstream
 behavior.
 
-The image's own diagnostics are unaffected either way: certificate,
-volume-lock and pgBackRest warnings from `wrapper.sh` stay on stderr.
+The image's own diagnostics are unaffected either way: certificate and
+pgBackRest warnings and every boot refusal from `wrapper.sh` go to stderr,
+and notes that the boot continues (a lock file that could not be opened)
+go to stdout.
 
 ### Available image tags
 
@@ -70,6 +209,53 @@ docker run ghcr.io/railwayapp-templates/postgres-ssl:17
 # Pin to specific minor version (recommended for production)
 docker run ghcr.io/railwayapp-templates/postgres-ssl:17.6
 ```
+
+### Extensions
+
+Besides Postgres's own contrib modules, the image ships
+[pgvector](https://github.com/pgvector/pgvector),
+[PostGIS](https://postgis.net) and
+[pgaudit](https://github.com/pgaudit/pgaudit) (PGDG's
+`postgresql-<major>-pgvector`, `postgresql-<major>-postgis-3` and
+`postgresql-<major>-pgaudit`). Each is a `CREATE EXTENSION` away (`vector`,
+`postgis`, `pgaudit`), from psql or the dashboard's Extensions card.
+
+pgvector is pinned at its 0.8 minor and PostGIS at 3.7 (3.6 on Postgres 13,
+which PostGIS 3.7 no longer supports); patch releases float. The major
+upgrade job carries PostGIS for both majors, so a 13 to 14 upgrade moves a
+3.6 catalog under the 3.7 library; run `ALTER EXTENSION postgis UPDATE`
+afterwards.
+
+Each image carries the newest build of both packages that its Postgres minor
+accepts (`apt-newest-installable.sh`, run by the image build). PGDG makes an
+extension build depend on the server minor it was compiled for when that
+minor changes what extensions link against, so a minor tag that is no longer
+its major's newest keeps the last build made for it, while the major tag and
+its newest minor follow the newest one.
+
+pgaudit refuses to load any way but `shared_preload_libraries`, so the image
+preloads it next to `pg_stat_statements` on every volume: `init-ssl.sh`
+writes `shared_preload_libraries = 'pg_stat_statements,pgaudit'` at initdb
+and `wrapper.sh` adds whichever of the two is missing on every boot, to
+volumes initialized before this and to an operator's own `ALTER SYSTEM` list
+(which overrides `postgresql.conf` as a whole). Preloaded with `pgaudit.log`
+unset it logs nothing and costs nothing; turning auditing on is
+
+```sql
+CREATE EXTENSION pgaudit;
+ALTER SYSTEM SET pgaudit.log = 'ddl, role';
+SELECT pg_reload_conf();
+```
+
+Audit lines land in the [server log stream](#server-log-stream). If you set
+`shared_preload_libraries` yourself, use list syntax (`= pg_stat_statements,
+pgaudit`): `ALTER SYSTEM` quotes a single `'a,b'` string as *one* library
+name and the next boot refuses with `could not access file "a,b"`.
+
+The [major version upgrade](#major-version-upgrades) job starts pg_upgrade's
+target server with the same preload list the volume had, so an installed
+pgaudit passes `--check`, and the upgraded database boots with it preloaded
+again.
 
 ### Base distro
 
@@ -202,7 +388,7 @@ Operator-facing env contract:
 | `WAL_ARCHIVE_REGION` | bucket region |
 | `WAL_ARCHIVE_KEY` / `WAL_ARCHIVE_SECRET` | bucket credentials |
 | `WAL_ARCHIVE_PATH` | path prefix where archive-push writes (default `/pgbackrest`) |
-| `WAL_RECOVER_FROM_BUCKET` / `_ENDPOINT` / `_REGION` / `_KEY` / `_SECRET` / `_PATH` | source-bucket coordinates on a PITR-restored fork; mounted as `repo2` (read-only) so `archive-get` and the empty-volume `pgbackrest restore` can pull source WAL during replay. Set by backboard on restore; not normally a manual knob. |
+| `WAL_RECOVER_FROM_BUCKET` / `_ENDPOINT` / `_REGION` / `_KEY` / `_SECRET` / `_PATH` | source-bucket coordinates on a PITR-restored fork; mounted as `repo2` (read-only) so `archive-get` and the empty-volume `pgbackrest restore` can pull source WAL during replay. Set by Railway on restore; not normally a manual knob. |
 | `POSTGRES_RECOVERY_TARGET_TIME` | ISO 8601 timestamp; stages archive-recovery replay on next start |
 | `POSTGRES_ARCHIVE_TIMEOUT` | seconds Postgres waits before forcing a WAL switch (default `60`) |
 | `WAL_BACKUP_FULL_INTERVAL_HOURS` | image-owned full base-backup cadence (default `168` = weekly; `0` disables periodic fulls). Initial / gap-recovery fulls fire regardless. |
@@ -306,12 +492,17 @@ conditions holds:
    full has been recorded on this volume. Triggers the first
    `--type=full`, anchoring the PITR window from the first archived LSN
    forward.
-2. **Gap recovery** — either the archive-push wrapper dropped a segment
-   (touches `$PGDATA/.pgbackrest_gap_pending`) or
-   `pg_stat_archiver.failed_count` grew since the last full. Once
-   archive failures have been quiescent for 5 minutes, runs a fresh full
-   so the PITR window resumes from the new base. The dropped segment
-   itself remains unrestorable; everything from the new base forward is.
+2. **Gap recovery** — WAL is missing from the bucket: either a segment
+   was dropped (by the archive-push wrapper or by pgBackRest's
+   `archive-push-queue-max`; both touch
+   `$PGDATA/.pgbackrest_gap_pending`) or the bucket has fallen
+   `WAL_LAG_GAP_THRESHOLD_SEGMENTS` behind what Postgres handed off. Once
+   the bucket receives WAL again, runs a differential so the PITR window
+   resumes from a new restore point. The dropped segment itself remains
+   unrestorable; everything from the new backup forward is. An
+   `archive_command` failure that Postgres retries successfully
+   (`pg_stat_archiver.failed_count` grows, nothing is dropped) loses no
+   WAL and triggers no backup.
 3. **Periodic** — `WAL_BACKUP_FULL_INTERVAL_HOURS` (default 168 h /
    weekly) for fulls, `WAL_BACKUP_DIFF_INTERVAL_HOURS` (default 24 h)
    for differentials. Set either to `0` to disable that schedule.
@@ -357,9 +548,9 @@ to restore from.
 
 `WAL_RECOVER_FROM_PATH` on a restored service must point at the
 specific source-side `cluster-<sysid>` sub-prefix the user wants to
-restore from — `pgbackrest restore` reads from one path. Backboard
-discovers per-cluster sub-prefixes by listing the bucket and
-surfaces them as separate "histories" in the restore UI.
+restore from — `pgbackrest restore` reads from one path. Railway
+reads the bucket's per-cluster sub-prefixes and shows them as
+separate "histories" in the restore UI.
 
 In HA, every Postgres node runs the watcher and standbys exit early on
 `SELECT pg_is_in_recovery()` — only the leader performs backups. v1 of
@@ -369,16 +560,17 @@ over; if its local state is stale, an extra full may run, which is
 harmless.
 
 **Queue-max-trip detection**: pgBackRest's `archive-push-queue-max` trip
-drops segments without going through the archive-push wrapper *and*
-without incrementing `failed_count`, so neither of those two gap signals
-fires on its own. The backup watcher closes this independently: every
+drops segments and reports them to Postgres as archived. The archive-push
+wrapper sees the drop in pgBackRest's output and touches the gap marker.
+The backup watcher also checks independently, which covers an async
+worker that is wedged without dropping anything: every
 poll (`WAL_BACKUP_POLL_INTERVAL_SECONDS`, default 60s) it compares
 `pg_stat_archiver.last_archived_wal` against the repo's archived
 high-water mark (`pgbackrest info --output=json`); once the lag reaches
 `WAL_LAG_GAP_THRESHOLD_SEGMENTS` (default 32 ≈ 512 MiB) it enters the
-gap-recovery state machine the same way the other two signals do, so a
-fresh full fires once grace elapses instead of waiting for the next
-periodic full (#85, hardened by #86).
+gap-recovery state machine the same way a wrapper drop does, so a
+differential fires once the bucket receives WAL again instead of waiting
+for the next periodic backup (#85, hardened by #86).
 
 `pgbackrest backup` is invoked with `--type=full` or `--type=diff`
 depending on the trigger; `[global:backup] process-max=1` defaults to one
@@ -463,9 +655,9 @@ docker build -f Dockerfile.upgrade \
 
 It runs against the database's own volume while the service is stopped, and
 selects its mode from the `UPGRADE_JOB_MODE` env var — never `startCommand`
-or a positional arg, which the dispatcher (railwayapp/mono#34384) can't rely
-on: Railway's two container runtimes disagree on how a deployment's
-`startCommand` composes with the image's own `ENTRYPOINT`. A positional arg
+or a positional arg, which Railway can't rely on: how a deployment's
+`startCommand` composes with the image's own `ENTRYPOINT` isn't
+guaranteed. A positional arg
 still works for local/manual runs and the e2e harness, which invoke the
 script directly, but only as a fallback — an env var takes priority, and an
 unrecognized positional arg refuses rather than silently defaulting to
@@ -590,8 +782,8 @@ validates those only syntactically — the libraries load at postmaster or
 connection start — so re-applying a value naming a library the new major's
 image doesn't ship would pass the statement and then refuse every subsequent
 boot, the exact failure not carrying the file exists to avoid (they stay in
-the stash for manual review, and the image manages `pg_stat_statements`
-preloading itself). A statement the server *rejects* still counts as a
+the stash for manual review, and the image manages `pg_stat_statements` and
+`pgaudit` preloading itself). A statement the server *rejects* still counts as a
 verdict; only settings that never reached the server (connection lost
 mid-restore, psql exit 2) keep the flag for a retry on the next boot.
 `postgresql.conf` itself is initdb + entrypoint output, not a user surface,
@@ -772,7 +964,7 @@ the old prefix stays in the bucket as a browsable, restorable history of
 the pre-upgrade cluster, but nothing expires it — its retention was driven
 by `pgbackrest expire` runs that now happen on the new prefix only. Adding
 expiry/cleanup for orphaned `cluster-*` prefixes (after a safety window) is
-an open follow-up, tracked for the dashboard/backboard side; the image does
+an open follow-up on the Railway side; the image does
 not delete archive data.
 
 There's also a small tail gap at the old prefix specifically: WAL written
