@@ -55,7 +55,7 @@ fail_dump() {
   local label="$1"; shift
   echo "${R}--- failure detail (${label}) ---${N}" >&2
   for c in "$@"; do
-    if docker ps -a --format '{{.Names}}' | grep -q "^${c}$"; then
+    if docker ps -a --format '{{.Names}}' | grep "^${c}$" >/dev/null; then
       echo "${R}--- docker logs ${c} (last 60) ---${N}" >&2
       docker logs --tail 60 "$c" 2>&1 | sed 's/^/    /' >&2
     fi
@@ -74,7 +74,7 @@ assert_eq() {
 
 assert_contains() {
   local haystack="$1" needle="$2" msg="$3"
-  if echo "$haystack" | grep -qF -- "$needle"; then return 0; fi
+  if echo "$haystack" | grep -F -- "$needle" >/dev/null; then return 0; fi
   echo "  expected to contain: $needle"
   echo "  actual (tail):       $(echo "$haystack" | tail -5)"
   echo "  msg:                 $msg"
@@ -83,7 +83,7 @@ assert_contains() {
 
 assert_not_contains() {
   local haystack="$1" needle="$2" msg="$3"
-  if ! echo "$haystack" | grep -qF -- "$needle"; then return 0; fi
+  if ! echo "$haystack" | grep -F -- "$needle" >/dev/null; then return 0; fi
   echo "  expected NOT to contain: $needle"
   echo "  msg:                     $msg"
   return 1
@@ -143,7 +143,7 @@ remove_container() {
   local name="$1" deadline=$(($(date +%s) + 30))
   docker rm -f "$name" >/dev/null 2>&1
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    docker ps -a --format '{{.Names}}' | grep -qx "$name" || return 0
+    docker ps -a --format '{{.Names}}' | grep -x "$name" >/dev/null || return 0
     sleep 1
   done
   echo "  container $name did not go away"
@@ -221,7 +221,7 @@ psql_in() {
 psql_must() {
   local container="$1" sql="$2" out
   out="$(psql_in "$container" "$sql")"
-  if echo "$out" | grep -qE "^(ERROR|FATAL|psql: error)"; then
+  if echo "$out" | grep -E "^(ERROR|FATAL|psql: error)" >/dev/null; then
     echo "  psql failed: $sql"
     echo "  output: $out"
     fail_dump "psql:$container" "$container"
@@ -302,6 +302,8 @@ seed_from_cluster() {
   psql_must seed-pg "CREATE INDEX upgrade_canary_body_idx ON upgrade_canary (body)" || return 1
   psql_must seed-pg "CREATE EXTENSION IF NOT EXISTS vector" || return 1
   psql_must seed-pg "CREATE TABLE embeddings (id int, v vector(3)); INSERT INTO embeddings VALUES (1, '[1,2,3]')" || return 1
+  psql_must seed-pg "CREATE EXTENSION IF NOT EXISTS postgis" || return 1
+  psql_must seed-pg "CREATE TABLE places (id int, geom geometry(Point, 4326)); INSERT INTO places VALUES (1, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326)); CREATE INDEX places_geom_idx ON places USING gist (geom)" || return 1
   if [ -n "$extra_sql" ]; then
     psql_must seed-pg "$extra_sql" || return 1
   fi
@@ -346,7 +348,7 @@ t_vanilla_boot() {
   fresh_volume "$vol" || return 1
   run_pg vanilla-pg "$vol" "$FROM_IMAGE" || return 1
   wait_for_pg vanilla-pg || { fail_dump vanilla vanilla-pg; return 1; }
-  psql_in vanilla-pg "SELECT 1" | grep -q 1 || return 1
+  psql_in vanilla-pg "SELECT 1" | grep 1 >/dev/null || return 1
   docker restart vanilla-pg >/dev/null
   wait_for_pg vanilla-pg || { fail_dump vanilla-restart vanilla-pg; return 1; }
   stop_pg vanilla-pg
@@ -578,7 +580,18 @@ t_upgrade_happy_path() {
   assert_contains "$(psql_in happy-pg "SELECT body FROM upgrade_canary WHERE body = 'row-500'")" "row-500" "index-reachable row" || return 1
   assert_eq "$(psql_in happy-pg 'SELECT count(*) FROM embeddings')" "1" "pgvector rows survived" || return 1
   assert_contains "$(psql_in happy-pg "SELECT v <-> '[1,2,3]' FROM embeddings LIMIT 1")" "0" "pgvector operator works on TO major" || return 1
+  assert_eq "$(psql_in happy-pg "SELECT id FROM places WHERE ST_DWithin(geom, ST_SetSRID(ST_MakePoint(-46.63, -23.55), 4326), 0.01)")" "1" "PostGIS query works on TO major" || return 1
   assert_contains "$(psql_in happy-pg 'SHOW server_version')" "$TO_VERSION." "server is TO major" || return 1
+  # The upgrade promotes a freshly initdb'd data directory, so its
+  # postgresql.conf starts without the image's TLS key exchange line. A
+  # database that lands on PostgreSQL 18 must offer the hybrid post-quantum
+  # group from its first boot there (older majors cannot take a group list).
+  if [ "$TO_VERSION" -ge 18 ]; then
+    local kex
+    assert_eq "$(psql_in happy-pg 'SHOW ssl_groups')" "X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1" "upgraded database offers the hybrid groups first" || return 1
+    kex=$(docker exec happy-pg bash -c 'openssl s_client -starttls postgres -connect 127.0.0.1:5432 -groups X25519MLKEM768 </dev/null 2>&1' || true)
+    assert_contains "$kex" "Negotiated TLS1.3 group: X25519MLKEM768" "upgraded database negotiates the hybrid key exchange" || return 1
+  fi
   stop_pg happy-pg
 }
 
@@ -605,7 +618,46 @@ t_manifest_mode() {
   run_job "$vol" manifest
   assert_eq "$JOB_RC" 0 "manifest exit code" || return 1
   assert_contains "$JOB_OUT" '"vector"' "pgvector present in manifest" || return 1
+  assert_contains "$JOB_OUT" '"pgaudit"' "pgaudit present in manifest" || return 1
+  assert_contains "$JOB_OUT" '"postgis"' "PostGIS present in manifest" || return 1
   assert_contains "$JOB_OUT" '"pg_stat_statements"' "contrib extension present" || return 1
+}
+
+# pgaudit on BOTH sides of the job image (Dockerfile.upgrade): pg_upgrade
+# starts the OLD server with the volume's own shared_preload_libraries, so
+# the FROM major's pgaudit.so must resolve, and --check verifies every
+# library the catalog references ($libdir/pgaudit, via the extension's
+# event-trigger functions) against the TO major's binaries — by LOADing it
+# on the target server, which pgaudit refuses unless preloaded there too, so
+# the job carries the old cluster's preload list onto the target server
+# (new_server_preload_options in upgrade-job.sh). Config restore still never
+# re-applies preload GUCs, but the image preloads pgaudit itself, so the
+# upgraded database's first boot has it loaded and its DDL (event triggers
+# included) works at once.
+t_pgaudit_survives_upgrade() {
+  local vol="upg-e2e-pgaudit"
+  fresh_volume "$vol" || return 1
+  run_pg pgaudit-pg "$vol" "$FROM_IMAGE" || return 1
+  wait_for_pg pgaudit-pg || { fail_dump pgaudit pgaudit-pg; return 1; }
+  assert_eq "$(psql_in pgaudit-pg 'SHOW shared_preload_libraries')" "pg_stat_statements,pgaudit" "image preloads pgaudit on the FROM major" || return 1
+  psql_must pgaudit-pg "CREATE EXTENSION pgaudit" || return 1
+  psql_must pgaudit-pg "CREATE TABLE pgaudit_canary (id int)" || return 1
+  stop_pg pgaudit-pg
+
+  run_job "$vol" check
+  assert_eq "$JOB_RC" 0 "--check passes with pgaudit preloaded and installed on the source" || { echo "$JOB_OUT" | tail -30; return 1; }
+  assert_contains "$JOB_OUT" "target server starts with shared_preload_libraries=pg_stat_statements,pgaudit" "preload list carried onto the target server" || return 1
+  run_job "$vol" upgrade
+  assert_eq "$JOB_RC" 0 "upgrade exit code" || { echo "$JOB_OUT" | tail -30; return 1; }
+
+  run_pg pgaudit2-pg "$vol" "$TO_IMAGE" || return 1
+  wait_for_pg pgaudit2-pg || { fail_dump pgaudit2 pgaudit2-pg; return 1; }
+  assert_eq "$(psql_in pgaudit2-pg "SELECT count(*) FROM pg_extension WHERE extname = 'pgaudit'")" "1" "pgaudit extension survived the upgrade" || return 1
+  assert_eq "$(psql_in pgaudit2-pg 'SHOW shared_preload_libraries')" "pg_stat_statements,pgaudit" "image preloads pgaudit on the TO major's first boot" || return 1
+  psql_must pgaudit2-pg "SET pgaudit.log = 'ddl'; CREATE TABLE pgaudit_after_upgrade (id int)" || return 1
+  assert_contains "$(docker logs pgaudit2-pg 2>&1)" "AUDIT: SESSION" "pgaudit logs DDL on the TO major" || return 1
+  assert_eq "$(psql_in pgaudit2-pg 'SELECT count(*) FROM pgaudit_canary')" "0" "pre-upgrade table readable" || return 1
+  stop_pg pgaudit2-pg
 }
 
 # pg_upgrade promotes a freshly initdb'd data directory, so postgresql.conf
@@ -675,7 +727,7 @@ t_analyze_staged() {
     stop_pg analyze-pg
     return 1
   fi
-  if echo "$logs" | grep -q "deadlock detected"; then
+  if echo "$logs" | grep "deadlock detected" >/dev/null; then
     echo "  the staged analyze and the reindex still deadlocked"
     echo "$logs" | grep -n "deadlock" | sed 's/^/    /'
     stop_pg analyze-pg
@@ -1008,7 +1060,7 @@ t_chained_upgrade_reclaims_by_own_age() {
 
   local deadline=$(($(date +%s) + 120)) reclaimed=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
-    if docker logs chainreclaim-pg 2>&1 | grep -qF "reclaiming the pre-upgrade data dir (${PGDATA_IN_VOLUME}.old-${FROM_VERSION})"; then
+    if docker logs chainreclaim-pg 2>&1 | grep -F "reclaiming the pre-upgrade data dir (${PGDATA_IN_VOLUME}.old-${FROM_VERSION})" >/dev/null; then
       reclaimed=1; break
     fi
     sleep 3
@@ -1519,7 +1571,7 @@ t_reindex_self_heals() {
     # say so and rebuild everything rather than declare a zero-work heal.
     assert_contains "$logs" "treated as suspect" "pre-15 source: baseline-unknown path taken" || return 1
     assert_contains "$logs" "reindexing" "pre-15 source: indexes actually rebuilt" || return 1
-  elif ! echo "$logs" | grep -Eq "no reindex needed|reindexed [0-9]+ collation-dependent"; then
+  elif ! echo "$logs" | grep -E "no reindex needed|reindexed [0-9]+ collation-dependent" >/dev/null; then
     # Same base distro on both images means zero work; a genuinely different
     # glibc/ICU between them makes a real rebuild the correct outcome too.
     echo "  expected the zero-work or completed-rebuild log after first boot"
@@ -2096,6 +2148,7 @@ ALL_TESTS=(
   t_upgrade_idempotent
   t_status_mode
   t_manifest_mode
+  t_pgaudit_survives_upgrade
   t_ssl_survives_upgrade
   t_analyze_staged
   t_config_restore_self_heals

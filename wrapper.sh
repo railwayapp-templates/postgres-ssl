@@ -305,17 +305,16 @@ if [ -f "$PGDATA/postmaster.pid" ]; then
   rm -f "$PGDATA/postmaster.pid" 2>/dev/null || true
 fi
 
-# Regenerate if the certificate is not a x509v3 certificate
-if [ -f "$SSL_DIR/server.crt" ] && ! openssl x509 -noout -text -in "$SSL_DIR/server.crt" | grep -q "DNS:localhost"; then
-  echo "Did not find a x509v3 certificate, regenerating certificates..."
-  bash "$INIT_SSL_SCRIPT"
-fi
-
-# Regenerate if the certificate has expired or will expire
-# 2592000 seconds = 30 days
-if [ -f "$SSL_DIR/server.crt" ] && ! openssl x509 -checkend 2592000 -noout -in "$SSL_DIR/server.crt"; then
-  echo "Certificate has or will expire soon, regenerating certificates..."
-  bash "$INIT_SSL_SCRIPT"
+# Keep the certificates right for THIS boot. init-ssl.sh decides what, if
+# anything, has to be issued again: a server certificate that is about to
+# expire, is not x509v3, or does not name every hostname this service is
+# reached by today (the private domain, and the public TCP proxy domain,
+# which only exists once a proxy is attached and can change afterwards). All
+# of those re-sign with the CA already on the volume; the CA itself is only
+# replaced when it is missing, damaged or about to expire, because clients
+# pin it. Certificates only: postgresql.conf is handled just below.
+if [ -f "$SSL_DIR/server.crt" ]; then
+  INIT_SSL_CERTS_ONLY=1 bash "$INIT_SSL_SCRIPT"
 fi
 
 # Generate a certificate if the database was initialized but is missing a certificate
@@ -385,41 +384,109 @@ EOF
   sync "$PG_HBA_FILE"
 fi
 
-# Adds pg_stat_statements to shared_preload_libraries in a config file
-# Usage: add_pg_stat_statements <config_file>
-add_pg_stat_statements() {
-  local config_file="$1"
-  local current_libs
-  # Extract value - handles quoted ('val', "val") and unquoted (val) formats
-  current_libs=$(grep -E "^[[:space:]]*shared_preload_libraries" "$config_file" 2>/dev/null | tail -1 | sed "s/.*=[[:space:]]*//; s/^['\"]//; s/['\"].*$//; s/[[:space:]]*$//")
-  if [ -n "$current_libs" ]; then
-    echo "shared_preload_libraries = '${current_libs},pg_stat_statements'" >> "$config_file"
-  else
-    echo "shared_preload_libraries = 'pg_stat_statements'" >> "$config_file"
-  fi
+# The libraries the image itself preloads, on every volume, at every boot:
+# pg_stat_statements because the dashboard's Stats tab reads its view, and
+# pgaudit because it refuses to load any other way (its _PG_init errors
+# outside shared_preload_libraries, so CREATE EXTENSION pgaudit — the
+# dashboard's Install button — only works when it is already here) while
+# costing nothing until pgaudit.log is set. init-ssl.sh writes both at
+# initdb; ensure_image_preload_libraries below adds whichever is missing
+# to a volume initialized before it was (and to an operator's own
+# ALTER SYSTEM list, which overrides postgresql.conf wholesale).
+IMAGE_PRELOAD_LIBRARIES="pg_stat_statements pgaudit"
+
+# The effective value of the LAST shared_preload_libraries assignment in a
+# config file, normalized to a bare comma list: quotes of both kinds and
+# whitespace stripped, trailing comment dropped. Empty when the file has no
+# assignment. The quote stripping is what makes ALTER SYSTEM's single-string
+# form ('"a,b"', which Postgres reads as ONE library named a,b) come out as
+# a,b here — the line this appends then repairs it.
+# Usage: preload_value <config_file>
+preload_value() {
+  grep -E '^[[:space:]]*shared_preload_libraries[[:space:]]*=' "$1" 2>/dev/null | tail -1 \
+    | sed 's/^[^=]*=//; s/#.*$//' | tr -d "'\"[:space:]"
 }
 
-# Ensure pg_stat_statements is in shared_preload_libraries for existing databases
-# This handles databases created before this setting was added
+# True when the file's effective preload list names <lib> as an element —
+# never a substring match: pgaudit.log = 'ddl' on another line must not
+# count as pgaudit being preloaded.
+# Usage: preload_has <config_file> <lib>
+preload_has() {
+  # No pipe into grep -q: it exits on the first match, the writer can take
+  # SIGPIPE, and under pipefail (the unit test) that reads as "not found".
+  case ",$(preload_value "$1")," in
+    *",$2,"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Appends an assignment that keeps the current list and adds <lib>.
+# Usage: add_preload_library <config_file> <lib>
+add_preload_library() {
+  local config_file="$1" lib="$2" current_libs
+  current_libs=$(preload_value "$config_file")
+  echo "shared_preload_libraries = '${current_libs:+${current_libs},}${lib}'" >> "$config_file"
+  # Flush it like the other config appends: a crash before writeback leaves
+  # the new length with zeroed data, and Postgres refuses the whole file.
+  sync "$config_file"
+}
+
+# Repairs a config file torn by a crash between an append and its writeback:
+# the length reached disk, the data did not, and the gap reads back as NUL
+# bytes. Postgres refuses such a file outright ("contains errors") on every
+# start, and greps for a setting miss it, so it never heals by itself. NULs
+# are never valid in a config file, so dropping them loses nothing. The
+# repaired copy is written next to the file, flushed, then moved over it.
+# Usage: heal_nul_bytes <config_file>
+heal_nul_bytes() {
+  local file="$1" tmp
+  [ -f "$file" ] || return 0
+  tr -d '\000' < "$file" | cmp -s - "$file" && return 0
+  echo "wrapper: $(basename "$file") holds NUL bytes from a torn write, removing them"
+  tmp="$file.heal.$$"
+  tr -d '\000' < "$file" > "$tmp"
+  chmod --reference="$file" "$tmp" 2>/dev/null || true
+  chown --reference="$file" "$tmp" 2>/dev/null || true
+  sync "$tmp"
+  mv -f "$tmp" "$file"
+  sync "$file"
+}
+
+# postgresql.conf always carries the image's list (init-ssl.sh wrote it;
+# older volumes get it appended). postgresql.auto.conf is only touched when
+# it already assigns the GUC — an ALTER SYSTEM there overrides
+# postgresql.conf as a whole, so a list set by the operator without the
+# image's libraries would silently drop them.
+# Usage: ensure_image_preload_libraries <postgresql.conf> <postgresql.auto.conf>
+ensure_image_preload_libraries() {
+  local conf="$1" auto_conf="$2" file lib
+  [ -f "$conf" ] || return 0
+  for file in "$conf" "$auto_conf"; do
+    [ -f "$file" ] || continue
+    if [ "$file" = "$auto_conf" ] && ! grep -qE '^[[:space:]]*shared_preload_libraries[[:space:]]*=' "$file"; then
+      continue
+    fi
+    for lib in $IMAGE_PRELOAD_LIBRARIES; do
+      preload_has "$file" "$lib" && continue
+      echo "wrapper: adding $lib to shared_preload_libraries in $(basename "$file")"
+      add_preload_library "$file" "$lib"
+    done
+  done
+}
+
 AUTO_CONF_FILE="$PGDATA/postgresql.auto.conf"
 
 # Raise max_connections so PgBouncer (3 replicas × default_pool_size=20 = 60
 # backend connections) doesn't exhaust the PostgreSQL default of 100. Writing
 # to auto.conf overrides postgresql.conf without touching the file Postgres
 # manages itself. Skipped if already set (e.g. via ALTER SYSTEM by the user).
+heal_nul_bytes "$AUTO_CONF_FILE"
 if [ -f "$POSTGRES_CONF_FILE" ] && ! grep -q "^[[:space:]]*max_connections" "$AUTO_CONF_FILE" 2>/dev/null; then
   echo "wrapper: setting max_connections = 500 in postgresql.auto.conf"
   echo "max_connections = 500" >> "$AUTO_CONF_FILE"
+  sync "$AUTO_CONF_FILE"
 fi
-if [ -f "$POSTGRES_CONF_FILE" ] && ! grep -q "pg_stat_statements" "$POSTGRES_CONF_FILE"; then
-  echo "Adding pg_stat_statements to shared_preload_libraries..."
-  add_pg_stat_statements "$POSTGRES_CONF_FILE"
-  # Only update auto.conf if it has shared_preload_libraries set (which would override postgresql.conf)
-  # and doesn't already have pg_stat_statements
-  if grep -q "^[[:space:]]*shared_preload_libraries" "$AUTO_CONF_FILE" 2>/dev/null && ! grep -q "pg_stat_statements" "$AUTO_CONF_FILE" 2>/dev/null; then
-    add_pg_stat_statements "$AUTO_CONF_FILE"
-  fi
-fi
+ensure_image_preload_libraries "$POSTGRES_CONF_FILE" "$AUTO_CONF_FILE"
 
 # -----------------------------------------------------------------------------
 # WAL archiving + PITR (tool-agnostic env contract)
@@ -1823,32 +1890,14 @@ configure_pgbackrest_recovery
 # empty, so its "postgresql.conf exists AND cert missing → regenerate" branch
 # didn't fire. Re-check now that the volume is in its final state. We only
 # regenerate cert files; postgresql.conf is already restored from source and
-# already references these paths, so we don't re-run init-ssl.sh (which would
-# append duplicate ssl_*_file lines and clobber any custom
-# shared_preload_libraries with `'pg_stat_statements'`).
+# already references these paths, so init-ssl.sh runs in its certificates-only
+# mode (the full run would append duplicate ssl_*_file lines and clobber any
+# custom shared_preload_libraries with the image's own list). It is the same
+# code every other boot runs, so the restored database's certificate names
+# the same hostnames as any other: the private domain and the public proxy.
 if [ -f "$POSTGRES_CONF_FILE" ] && [ ! -f "$SSL_DIR/server.crt" ]; then
   echo "Generating SSL certs after restore (cert files were not in pgbackrest backup)..."
-  sudo mkdir -p "$SSL_DIR"
-  sudo chown postgres:postgres "$SSL_DIR"
-  openssl req -new -x509 -days "${SSL_CERT_DAYS:-820}" -nodes -text \
-    -out "$SSL_DIR/root.crt" -keyout "$SSL_DIR/root.key" -subj "/CN=root-ca"
-  chmod og-rwx "$SSL_DIR/root.key"
-  openssl req -new -nodes -text \
-    -out "$SSL_DIR/server.csr" -keyout "$SSL_DIR/server.key" -subj "/CN=localhost"
-  chown postgres:postgres "$SSL_DIR/server.key"
-  chmod og-rwx "$SSL_DIR/server.key"
-  cat >| "$SSL_DIR/v3.ext" <<EOF
-[v3_req]
-authorityKeyIdentifier = keyid, issuer
-basicConstraints = critical, CA:TRUE
-keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment
-subjectAltName = DNS:localhost
-EOF
-  openssl x509 -req -in "$SSL_DIR/server.csr" -extfile "$SSL_DIR/v3.ext" \
-    -extensions v3_req -text -days "${SSL_CERT_DAYS:-820}" \
-    -CA "$SSL_DIR/root.crt" -CAkey "$SSL_DIR/root.key" -CAcreateserial \
-    -out "$SSL_DIR/server.crt"
-  chown postgres:postgres "$SSL_DIR/server.crt"
+  INIT_SSL_CERTS_ONLY=1 bash "$INIT_SSL_SCRIPT"
 fi
 
 # Unset PG* libpq env vars BEFORE forking pgbackrest's stanza-create / watcher
@@ -1971,8 +2020,9 @@ fork_post_upgrade_analyze() {
 # so re-applying a value that names a library the new major's image doesn't
 # ship would pass here and then refuse every subsequent boot or connection,
 # which is the exact disaster class not carrying the file avoids. The image
-# also actively manages shared_preload_libraries itself (pg_stat_statements,
-# see add_pg_stat_statements above).
+# also actively manages shared_preload_libraries itself (pg_stat_statements
+# and pgaudit, see ensure_image_preload_libraries above), so the libraries
+# the platform relies on are back on the first boot regardless.
 # postgresql.conf itself is not re-applied: on this image it is initdb +
 # entrypoint output, not a user surface — its stash stays as reference.
 # One-shot across restarts via the marker's needsConfigReview flag.
