@@ -620,6 +620,7 @@ t_manifest_mode() {
   assert_contains "$JOB_OUT" '"vector"' "pgvector present in manifest" || return 1
   assert_contains "$JOB_OUT" '"pgaudit"' "pgaudit present in manifest" || return 1
   assert_contains "$JOB_OUT" '"postgis"' "PostGIS present in manifest" || return 1
+  assert_contains "$JOB_OUT" '"pg_cron"' "pg_cron present in manifest" || return 1
   assert_contains "$JOB_OUT" '"pg_stat_statements"' "contrib extension present" || return 1
 }
 
@@ -639,25 +640,60 @@ t_pgaudit_survives_upgrade() {
   fresh_volume "$vol" || return 1
   run_pg pgaudit-pg "$vol" "$FROM_IMAGE" || return 1
   wait_for_pg pgaudit-pg || { fail_dump pgaudit pgaudit-pg; return 1; }
-  assert_eq "$(psql_in pgaudit-pg 'SHOW shared_preload_libraries')" "pg_stat_statements,pgaudit" "image preloads pgaudit on the FROM major" || return 1
+  assert_eq "$(psql_in pgaudit-pg 'SHOW shared_preload_libraries')" "pg_stat_statements,pgaudit,pg_cron" "image preloads pgaudit on the FROM major" || return 1
   psql_must pgaudit-pg "CREATE EXTENSION pgaudit" || return 1
   psql_must pgaudit-pg "CREATE TABLE pgaudit_canary (id int)" || return 1
   stop_pg pgaudit-pg
 
   run_job "$vol" check
   assert_eq "$JOB_RC" 0 "--check passes with pgaudit preloaded and installed on the source" || { echo "$JOB_OUT" | tail -30; return 1; }
-  assert_contains "$JOB_OUT" "target server starts with shared_preload_libraries=pg_stat_statements,pgaudit" "preload list carried onto the target server" || return 1
+  assert_contains "$JOB_OUT" "target server starts with shared_preload_libraries=pg_stat_statements,pgaudit,pg_cron" "preload list carried onto the target server" || return 1
   run_job "$vol" upgrade
   assert_eq "$JOB_RC" 0 "upgrade exit code" || { echo "$JOB_OUT" | tail -30; return 1; }
 
   run_pg pgaudit2-pg "$vol" "$TO_IMAGE" || return 1
   wait_for_pg pgaudit2-pg || { fail_dump pgaudit2 pgaudit2-pg; return 1; }
   assert_eq "$(psql_in pgaudit2-pg "SELECT count(*) FROM pg_extension WHERE extname = 'pgaudit'")" "1" "pgaudit extension survived the upgrade" || return 1
-  assert_eq "$(psql_in pgaudit2-pg 'SHOW shared_preload_libraries')" "pg_stat_statements,pgaudit" "image preloads pgaudit on the TO major's first boot" || return 1
+  assert_eq "$(psql_in pgaudit2-pg 'SHOW shared_preload_libraries')" "pg_stat_statements,pgaudit,pg_cron" "image preloads pgaudit on the TO major's first boot" || return 1
   psql_must pgaudit2-pg "SET pgaudit.log = 'ddl'; CREATE TABLE pgaudit_after_upgrade (id int)" || return 1
   assert_contains "$(docker logs pgaudit2-pg 2>&1)" "AUDIT: SESSION" "pgaudit logs DDL on the TO major" || return 1
   assert_eq "$(psql_in pgaudit2-pg 'SELECT count(*) FROM pgaudit_canary')" "0" "pre-upgrade table readable" || return 1
   stop_pg pgaudit2-pg
+}
+
+# pg_cron on both sides of the job image, like pgaudit: the image preloads
+# it on the FROM major and the job carries the preload list onto the target
+# server. pg_upgrade drops and recreates the postgres database on the target,
+# the database pg_cron's launcher holds a session in; pg_cron starts no
+# launcher in binary-upgrade mode, which this proves by the upgrade passing.
+# The upgraded database's first boot runs the job scheduled before it.
+t_pg_cron_survives_upgrade() {
+  local vol="upg-e2e-pgcron"
+  fresh_volume "$vol" || return 1
+  run_pg pgcron-pg "$vol" "$FROM_IMAGE" || return 1
+  wait_for_pg pgcron-pg || { fail_dump pgcron pgcron-pg; return 1; }
+  psql_must pgcron-pg "CREATE EXTENSION pg_cron" || return 1
+  psql_must pgcron-pg "CREATE TABLE cron_ticks (at timestamptz)" || return 1
+  psql_must pgcron-pg "SELECT cron.schedule('tick', '1 seconds', 'INSERT INTO cron_ticks VALUES (now())')" || return 1
+  stop_pg pgcron-pg
+
+  run_job "$vol" check
+  assert_eq "$JOB_RC" 0 "--check passes with pg_cron installed on the source" || { echo "$JOB_OUT" | tail -30; return 1; }
+  run_job "$vol" upgrade
+  assert_eq "$JOB_RC" 0 "upgrade exit code" || { echo "$JOB_OUT" | tail -30; return 1; }
+
+  run_pg pgcron2-pg "$vol" "$TO_IMAGE" || return 1
+  wait_for_pg pgcron2-pg || { fail_dump pgcron2 pgcron2-pg; return 1; }
+  assert_eq "$(psql_in pgcron2-pg "SELECT jobname FROM cron.job")" "tick" "the job survived the upgrade" || return 1
+  local before after=0 deadline=$(($(date +%s) + 30))
+  before=$(psql_in pgcron2-pg "SELECT count(*) FROM cron_ticks")
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    after=$(psql_in pgcron2-pg "SELECT count(*) FROM cron_ticks")
+    [ "${after:-0}" -gt "$before" ] 2>/dev/null && break
+    sleep 1
+  done
+  [ "${after:-0}" -gt "$before" ] 2>/dev/null || { echo "  the job did not run on the TO major ($before -> $after)"; fail_dump pgcron2 pgcron2-pg; return 1; }
+  stop_pg pgcron2-pg
 }
 
 # pg_upgrade promotes a freshly initdb'd data directory, so postgresql.conf
@@ -2149,6 +2185,7 @@ ALL_TESTS=(
   t_status_mode
   t_manifest_mode
   t_pgaudit_survives_upgrade
+  t_pg_cron_survives_upgrade
   t_ssl_survives_upgrade
   t_analyze_staged
   t_config_restore_self_heals

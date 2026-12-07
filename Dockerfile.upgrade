@@ -52,6 +52,8 @@ RUN echo "refresh key: ${PKG_REFRESH}" \
       postgresql-${FROM_VERSION}-postgis-3 \
       postgresql-${FROM_VERSION}-pgaudit \
       postgresql-${TO_VERSION}-pgaudit \
+      postgresql-${FROM_VERSION}-cron \
+      postgresql-${TO_VERSION}-cron \
       jq \
     # The target major's PostGIS must load on the held target minor; see
     # postgis-newest-loadable.sh for why apt's dependencies do not ensure it.
