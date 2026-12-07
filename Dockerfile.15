@@ -19,6 +19,20 @@ ARG POSTGRES_VERSION=15
 # The build workflow's content gate reads this ARG so it tracks the pinned
 # base, not the floating alias.
 ARG DEBIAN_RELEASE=trixie
+# pgmq has no PGDG package, so its files come from the upstream release
+# tarball, pinned by version AND checksum: a re-cut tarball fails the build
+# instead of changing what ships. It is SQL and PL/pgSQL only (no shared
+# library, nothing to preload), so installing it is copying files
+# (install-pgmq.sh); this stage keeps the tarball out of the image's layers.
+# Upstream supports Postgres 15 and newer, so Dockerfile.13 and Dockerfile.14
+# do not carry it. A version bump moves both ARGs together.
+FROM postgres:${POSTGRES_VERSION}-${DEBIAN_RELEASE} AS pgmq
+ARG PGMQ_VERSION=1.13.2
+ARG PGMQ_SHA256=a09f6db254a72a8b240f7071f8adf6540108cd959adf0f7ddfcfa118ee345ccc
+ADD --checksum=sha256:${PGMQ_SHA256} https://github.com/pgmq/pgmq/archive/refs/tags/v${PGMQ_VERSION}.tar.gz /pgmq.tar.gz
+COPY --chmod=755 install-pgmq.sh /usr/local/bin/install-pgmq.sh
+RUN install-pgmq.sh /pgmq.tar.gz /out
+
 FROM postgres:${POSTGRES_VERSION}-${DEBIAN_RELEASE}
 # Extension packages are pinned AT THE MINOR: the volume keeps each
 # extension's SQL catalog at install-time version while the image carries
@@ -88,6 +102,8 @@ RUN echo "refresh key: ${PKG_REFRESH}" \
     && echo "postgis: postgresql-15-postgis-3=${POSTGIS_VERSION}" \
     && apt-mark unhold postgresql-15 postgresql-client-15 \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=pgmq /out/ /usr/share/postgresql/15/extension/
 
 # Allow the postgres user to execute certain commands as root without a password
 RUN echo "postgres ALL=(root) NOPASSWD: /usr/bin/mkdir, /bin/chown, /usr/bin/openssl" > /etc/sudoers.d/postgres

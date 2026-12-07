@@ -220,6 +220,16 @@ Besides Postgres's own contrib modules, the image ships
 `postgresql-<major>-pgaudit`). Each is a `CREATE EXTENSION` away (`vector`,
 `postgis`, `pgaudit`), from psql or the dashboard's Extensions card.
 
+On Postgres 15 and newer the image also ships
+[pgmq](https://github.com/pgmq/pgmq), a message queue built on plain tables
+(`CREATE EXTENSION pgmq`, which a database owner can run without superuser).
+It has no PGDG package, so the image build takes its files from the upstream
+release tarball, pinned by version and checksum (`PGMQ_VERSION` and
+`PGMQ_SHA256` in the Dockerfiles, moved together). It is SQL and PL/pgSQL
+only: nothing is preloaded and a major version upgrade carries its queues
+like any other table. Partitioned queues (`pgmq.create_partitioned`) need
+pg_partman, which the image does not ship.
+
 pgvector is pinned at its 0.8 minor and PostGIS at 3.7 (3.6 on Postgres 13,
 which PostGIS 3.7 no longer supports); patch releases float. The major
 upgrade job carries PostGIS for both majors, so a 13 to 14 upgrade moves a

@@ -622,6 +622,40 @@ t_manifest_mode() {
   assert_contains "$JOB_OUT" '"postgis"' "PostGIS present in manifest" || return 1
   assert_contains "$JOB_OUT" '"pg_cron"' "pg_cron present in manifest" || return 1
   assert_contains "$JOB_OUT" '"pg_stat_statements"' "contrib extension present" || return 1
+  if [ "$TO_VERSION" -ge 15 ]; then
+    assert_contains "$JOB_OUT" '"pgmq"' "pgmq present in manifest" || return 1
+  fi
+}
+
+# pgmq has no shared library, so pg_upgrade carries it as plain catalog
+# objects and tables: a queue created on the FROM major keeps its unread
+# message, and takes new ones, on the TO major. pgmq ships from Postgres 15.
+t_pgmq_survives_upgrade() {
+  if [ "$FROM_VERSION" -lt 15 ]; then
+    note "skipped: pgmq ships from Postgres 15, the $FROM_VERSION image does not carry it"
+    return 0
+  fi
+  local vol="upg-e2e-pgmq"
+  fresh_volume "$vol" || return 1
+  run_pg pgmq-pg "$vol" "$FROM_IMAGE" || return 1
+  wait_for_pg pgmq-pg || { fail_dump pgmq pgmq-pg; return 1; }
+  psql_must pgmq-pg "CREATE EXTENSION pgmq" || return 1
+  psql_must pgmq-pg "SELECT pgmq.create('jobs')" || return 1
+  psql_must pgmq-pg "SELECT pgmq.send('jobs', '{\"n\": 1}')" || return 1
+  stop_pg pgmq-pg
+
+  run_job "$vol" check
+  assert_eq "$JOB_RC" 0 "--check passes with pgmq installed on the source" || { echo "$JOB_OUT" | tail -30; return 1; }
+  run_job "$vol" upgrade
+  assert_eq "$JOB_RC" 0 "upgrade exit code" || { echo "$JOB_OUT" | tail -30; return 1; }
+
+  run_pg pgmq2-pg "$vol" "$TO_IMAGE" || return 1
+  wait_for_pg pgmq2-pg || { fail_dump pgmq2 pgmq2-pg; return 1; }
+  assert_eq "$(psql_in pgmq2-pg "SELECT count(*) FROM pg_extension WHERE extname = 'pgmq'")" "1" "pgmq extension survived the upgrade" || return 1
+  assert_eq "$(psql_in pgmq2-pg "SELECT message->>'n' FROM pgmq.read('jobs', 30, 1)")" "1" "the message sent before the upgrade is read after it" || return 1
+  psql_must pgmq2-pg "SELECT pgmq.send('jobs', '{\"n\": 2}')" || return 1
+  assert_eq "$(psql_in pgmq2-pg "SELECT queue_length FROM pgmq.metrics('jobs')")" "2" "the queue takes new messages on the TO major" || return 1
+  stop_pg pgmq2-pg
 }
 
 # pgaudit on BOTH sides of the job image (Dockerfile.upgrade): pg_upgrade
@@ -2186,6 +2220,7 @@ ALL_TESTS=(
   t_manifest_mode
   t_pgaudit_survives_upgrade
   t_pg_cron_survives_upgrade
+  t_pgmq_survives_upgrade
   t_ssl_survives_upgrade
   t_analyze_staged
   t_config_restore_self_heals
