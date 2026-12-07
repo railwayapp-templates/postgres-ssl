@@ -392,8 +392,15 @@ fi
 # costing nothing until pgaudit.log is set. init-ssl.sh writes both at
 # initdb; ensure_image_preload_libraries below adds whichever is missing
 # to a volume initialized before it was (and to an operator's own
-# ALTER SYSTEM list, which overrides postgresql.conf wholesale).
-IMAGE_PRELOAD_LIBRARIES="pg_stat_statements pgaudit"
+# ALTER SYSTEM list, which overrides postgresql.conf wholesale). pg_cron
+# for the same reason as pgaudit: its scheduler is a background worker that
+# only starts from shared_preload_libraries. cron.database_name is left at
+# pg_cron's default, the postgres database: the launcher holds a session in
+# that database from boot, extension created or not, and a session blocks
+# DROP DATABASE, CREATE DATABASE ... TEMPLATE and ALTER DATABASE ... RENAME
+# there (so pg_restore --clean --create too). Pointing it at POSTGRES_DB
+# would take those away from every volume's own database.
+IMAGE_PRELOAD_LIBRARIES="pg_stat_statements pgaudit pg_cron"
 
 # The effective value of the LAST shared_preload_libraries assignment in a
 # config file, normalized to a bare comma list: quotes of both kinds and
@@ -2222,9 +2229,9 @@ fork_post_upgrade_analyze() {
 # so re-applying a value that names a library the new major's image doesn't
 # ship would pass here and then refuse every subsequent boot or connection,
 # which is the exact disaster class not carrying the file avoids. The image
-# also actively manages shared_preload_libraries itself (pg_stat_statements
-# and pgaudit, see ensure_image_preload_libraries above), so the libraries
-# the platform relies on are back on the first boot regardless.
+# also actively manages shared_preload_libraries itself (pg_stat_statements,
+# pgaudit and pg_cron, see ensure_image_preload_libraries above), so the
+# libraries the platform relies on are back on the first boot regardless.
 # postgresql.conf itself is not re-applied: on this image it is initdb +
 # entrypoint output, not a user surface — its stash stays as reference.
 # One-shot across restarts via the marker's needsConfigReview flag.

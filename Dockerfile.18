@@ -36,6 +36,14 @@ FROM postgres:${POSTGRES_VERSION}-${DEBIAN_RELEASE}
 ARG PGVECTOR_PKG_VERSION=0.8.*
 # PostGIS is pinned at its minor the same way.
 ARG POSTGIS_PKG_VERSION=3.7.*
+# pg_cron is pinned at its minor like pgvector: the volume keeps the
+# extension's catalog at its install-time version under the image's .so.
+# The image preloads it (init-ssl.sh at initdb, wrapper.sh on every boot):
+# its scheduler is a background worker that only starts from
+# shared_preload_libraries, so CREATE EXTENSION pg_cron could not work
+# otherwise. cron.database_name stays at pg_cron's default, the postgres
+# database (see README "Extensions" for why).
+ARG PG_CRON_PKG_VERSION=1.6.*
 # pgaudit is deliberately NOT version-pinned. Upstream keeps one release
 # branch per Postgres major (1.5 for 13, 1.6 for 14, 1.7 for 15, 16.x for
 # 16, 17.x for 17, ...) and pgdg's postgresql-<major>-pgaudit package only
@@ -49,7 +57,7 @@ ARG POSTGIS_PKG_VERSION=3.7.*
 # any other way, and preloaded with pgaudit.log unset it is inert, so
 # CREATE EXTENSION pgaudit simply works (see README "Extensions").
 
-# Install OpenSSL, sudo, pgvector, PostGIS, pgaudit, pgbackrest, tini (PID 1, see ENTRYPOINT
+# Install OpenSSL, sudo, pgvector, PostGIS, pgaudit, pg_cron, pgbackrest, tini (PID 1, see ENTRYPOINT
 # below), and ca-certificates (needed
 # so pgbackrest can verify the TLS cert of the S3 endpoint — postgres base
 # image disables apt Recommends, so ca-certificates isn't pulled implicitly)
@@ -73,8 +81,9 @@ RUN echo "refresh key: ${PKG_REFRESH}" \
     && apt-get update && apt-get upgrade -y \
     && PGVECTOR_PKG="postgresql-18-pgvector=$(apt-newest-installable.sh postgresql-18-pgvector "${PGVECTOR_PKG_VERSION}")" \
     && PGAUDIT_PKG="postgresql-18-pgaudit=$(apt-newest-installable.sh postgresql-18-pgaudit)" \
-    && echo "extension packages: ${PGVECTOR_PKG} ${PGAUDIT_PKG}" \
-    && apt-get install -y openssl sudo ca-certificates jq pgbackrest tini "${PGVECTOR_PKG}" "${PGAUDIT_PKG}" \
+    && PG_CRON_PKG="postgresql-18-cron=$(apt-newest-installable.sh postgresql-18-cron "${PG_CRON_PKG_VERSION}")" \
+    && echo "extension packages: ${PGVECTOR_PKG} ${PGAUDIT_PKG} ${PG_CRON_PKG}" \
+    && apt-get install -y openssl sudo ca-certificates jq pgbackrest tini "${PGVECTOR_PKG}" "${PGAUDIT_PKG}" "${PG_CRON_PKG}" \
     && POSTGIS_VERSION="$(postgis-newest-loadable.sh 18 "${POSTGIS_PKG_VERSION}")" \
     && echo "postgis: postgresql-18-postgis-3=${POSTGIS_VERSION}" \
     && apt-mark unhold postgresql-18 postgresql-client-18 \

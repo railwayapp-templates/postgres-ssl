@@ -257,6 +257,39 @@ target server with the same preload list the volume had, so an installed
 pgaudit passes `--check`, and the upgraded database boots with it preloaded
 again.
 
+The image also ships [pg_cron](https://github.com/citusdata/pg_cron) (PGDG's
+`postgresql-<major>-cron`, pinned at its 1.6 minor). It is preloaded the same
+way as pgaudit, because its scheduler is a background worker that only starts
+from `shared_preload_libraries`. It lives in pg_cron's default database,
+`postgres`: create the extension there and schedule jobs into any database.
+
+```sql
+-- connected to the postgres database
+CREATE EXTENSION pg_cron;
+SELECT cron.schedule_in_database('nightly-vacuum', '0 3 * * *', 'VACUUM ANALYZE', 'railway');
+```
+
+The image does not point `cron.database_name` at `POSTGRES_DB` because the
+launcher holds a session in its database from boot, whether or not the
+extension is created, and that session blocks `DROP DATABASE`,
+`CREATE DATABASE ... TEMPLATE` and `ALTER DATABASE ... RENAME` there (and so
+`pg_restore --clean --create`). To move it anyway,
+`ALTER SYSTEM SET cron.database_name = 'railway'` and restart; the database
+must exist, or the launcher exits and is restarted every second with a
+`FATAL` line each time.
+
+The [major version upgrade](#major-version-upgrades) job carries pg_cron for
+both majors, and the upgraded database's first boot runs the scheduled jobs
+again. A `cron.database_name` moved with `ALTER SYSTEM` comes back with the
+other `ALTER SYSTEM` settings on that first boot and takes effect on the
+restart after it; until then the jobs do not run.
+
+Schedules are in GMT unless `cron.timezone` says otherwise. Jobs connect
+over loopback, which the image's `pg_hba.conf` trusts. The launcher takes
+one of the `max_worker_processes` slots. A restored copy or a PITR fork
+carries the source's `cron.job` rows and runs the same jobs against its own
+data: unschedule there what should not run twice.
+
 ### Base distro
 
 Every `Dockerfile.<major>` (and `Dockerfile.upgrade`) builds `FROM

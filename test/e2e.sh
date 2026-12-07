@@ -1704,7 +1704,7 @@ t_pgaudit_preloaded_by_image() {
 
   local libs
   libs=$(docker exec "$name" psql -U postgres -At -c "SHOW shared_preload_libraries")
-  assert_eq "$libs" "pg_stat_statements,pgaudit" "fresh volume preloads both image libraries" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_eq "$libs" "pg_stat_statements,pgaudit,pg_cron" "fresh volume preloads every image library" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
 
   # One session: the SET scopes pgaudit.log to it, and the CREATE TABLE is the
   # DDL it must log (pgaudit's SESSION line goes to the server log stream).
@@ -1716,11 +1716,11 @@ t_pgaudit_preloaded_by_image() {
     || { ko "$t" "no pgaudit SESSION line for the CREATE TABLE in the server log"; fail_dump "$t" "$name"; return; }
 
   # A volume from before the image preloaded pgaudit.
-  docker exec "$name" sed -i "s/^shared_preload_libraries = 'pg_stat_statements,pgaudit'$/shared_preload_libraries = 'pg_stat_statements'/" /var/lib/postgresql/data/postgresql.conf
+  docker exec "$name" sed -i "s/^shared_preload_libraries = 'pg_stat_statements,pgaudit,pg_cron'$/shared_preload_libraries = 'pg_stat_statements'/" /var/lib/postgresql/data/postgresql.conf
   docker restart "$name" >/dev/null
   wait_for_pg "$name" || { ko "$t" "postgres did not come back (legacy postgresql.conf)"; fail_dump "$t" "$name"; return; }
   libs=$(docker exec "$name" psql -U postgres -At -c "SHOW shared_preload_libraries")
-  assert_eq "$libs" "pg_stat_statements,pgaudit" "wrapper re-adds pgaudit to a legacy postgresql.conf" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_eq "$libs" "pg_stat_statements,pgaudit,pg_cron" "wrapper re-adds pgaudit to a legacy postgresql.conf" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
   wait_for_log_line "$name" "adding pgaudit to shared_preload_libraries in postgresql.conf" 5 \
     || { ko "$t" "wrapper did not report the postgresql.conf repair"; fail_dump "$t" "$name"; return; }
 
@@ -1733,7 +1733,7 @@ t_pgaudit_preloaded_by_image() {
   docker restart "$name" >/dev/null
   wait_for_pg "$name" || { ko "$t" "postgres did not come back (auto.conf override)"; fail_dump "$t" "$name"; return; }
   libs=$(docker exec "$name" psql -U postgres -At -c "SHOW shared_preload_libraries")
-  assert_eq "$libs" "pg_stat_statements,pgaudit" "wrapper re-adds pgaudit to an operator auto.conf list" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  assert_eq "$libs" "pg_stat_statements,pgaudit,pg_cron" "wrapper re-adds pgaudit to an operator auto.conf list" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
   wait_for_log_line "$name" "adding pgaudit to shared_preload_libraries in postgresql.auto.conf" 5 \
     || { ko "$t" "wrapper did not report the auto.conf repair"; fail_dump "$t" "$name"; return; }
   # The system-wide pgaudit.log now audits every session's DDL.
@@ -1741,6 +1741,69 @@ t_pgaudit_preloaded_by_image() {
     || { ko "$t" "DDL failed after the auto.conf repair"; fail_dump "$t" "$name"; return; }
   wait_for_log_line "$name" "AUDIT: SESSION,.*,DDL,CREATE TABLE,TABLE,public.pgaudit_canary_2" 10 \
     || { ko "$t" "no pgaudit SESSION line under the system-wide pgaudit.log"; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
+# pg_cron is image-managed like pgaudit: preloaded on every volume, because
+# its scheduler only starts from shared_preload_libraries. It lives in
+# pg_cron's default database, postgres, not in POSTGRES_DB: the launcher
+# holds a session in its database from boot, extension created or not, and
+# that session blocks DROP DATABASE / CREATE DATABASE ... TEMPLATE there.
+# Run with the template's POSTGRES_DB=railway: the template's database stays
+# free of that session, a job scheduled from postgres runs in railway (pg_cron
+# connects back over loopback, so this also proves pg_hba lets it in), and a
+# volume from before the image preloaded pg_cron gets it on the next boot.
+t_pg_cron_preloaded_by_image() {
+  local t=t_pg_cron_preloaded_by_image
+  local name=t-pgcron-${PG_VERSION}
+  local vol=${name}-vol
+  rebuild_image  # asserts on init-ssl.sh / wrapper.sh behavior, which the tag alone does not pin
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -e POSTGRES_DB=railway -v "$vol:/var/lib/postgresql/data"
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "pg_cron scheduler started" 10 || { ko "$t" "no pg_cron launcher"; fail_dump "$t" "$name"; return; }
+
+  assert_eq "$(docker exec "$name" psql -U postgres -At -c "SELECT datname FROM pg_stat_activity WHERE backend_type = 'pg_cron launcher'")" "postgres" "the idle launcher sits in the postgres database" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE DATABASE railway_copy TEMPLATE railway" \
+    -c "DROP DATABASE railway_copy" >/dev/null \
+    || { ko "$t" "the template's database cannot be used as a template with pg_cron preloaded"; fail_dump "$t" "$name"; return; }
+
+  docker exec "$name" psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE EXTENSION pg_cron" >/dev/null \
+    || { ko "$t" "CREATE EXTENSION pg_cron failed in the postgres database"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -d railway -v ON_ERROR_STOP=1 \
+    -c "CREATE TABLE cron_ticks (at timestamptz)" >/dev/null \
+    || { ko "$t" "could not create the job's table"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -d postgres -v ON_ERROR_STOP=1 \
+    -c "SELECT cron.schedule_in_database('tick', '1 seconds', 'INSERT INTO cron_ticks VALUES (now())', 'railway')" >/dev/null \
+    || { ko "$t" "cron.schedule_in_database failed"; fail_dump "$t" "$name"; return; }
+  local deadline=$(($(date +%s) + 20)) ticks=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    ticks=$(docker exec "$name" psql -U postgres -d railway -At -c "SELECT count(*) FROM cron_ticks")
+    [ "${ticks:-0}" -ge 2 ] && break
+    sleep 1
+  done
+  [ "${ticks:-0}" -ge 2 ] || { ko "$t" "the scheduled job did not run (ticks=$ticks): $(docker exec "$name" psql -U postgres -d postgres -At -c "SELECT status, return_message FROM cron.job_run_details ORDER BY runid DESC LIMIT 1")"; fail_dump "$t" "$name"; return; }
+
+  # A volume from before the image preloaded pg_cron.
+  docker exec "$name" sed -i "s/^shared_preload_libraries = 'pg_stat_statements,pgaudit,pg_cron'$/shared_preload_libraries = 'pg_stat_statements,pgaudit'/" /var/lib/postgresql/data/postgresql.conf
+  docker restart "$name" >/dev/null
+  wait_for_pg "$name" || { ko "$t" "postgres did not come back (legacy postgresql.conf)"; fail_dump "$t" "$name"; return; }
+  assert_eq "$(docker exec "$name" psql -U postgres -At -c "SHOW shared_preload_libraries")" "pg_stat_statements,pgaudit,pg_cron" "wrapper adds pg_cron to a legacy postgresql.conf" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  local before after=0
+  before=$(docker exec "$name" psql -U postgres -d railway -At -c "SELECT count(*) FROM cron_ticks")
+  deadline=$(($(date +%s) + 20))
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    after=$(docker exec "$name" psql -U postgres -d railway -At -c "SELECT count(*) FROM cron_ticks")
+    [ "${after:-0}" -gt "$before" ] && break
+    sleep 1
+  done
+  [ "${after:-0}" -gt "$before" ] || { ko "$t" "the job did not run again after the restart ($before -> $after)"; fail_dump "$t" "$name"; return; }
 
   ok "$t"
   docker rm -f "$name" >/dev/null
@@ -6740,6 +6803,7 @@ ALL_TESTS=(
   t_archiving_boot_survives_pghostaddr
   t_alter_system_survives_restart
   t_pgaudit_preloaded_by_image
+  t_pg_cron_preloaded_by_image
   t_postgis_create_extension
   t_s3_unreachable_pg_stays_up
   t_queue_max_5gib_trips
