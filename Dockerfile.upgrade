@@ -16,6 +16,17 @@ ARG TO_VERSION=17
 # as the runtime image that will serve the upgraded cluster — otherwise the
 # first runtime boot sees a spurious (or, worse, masked) collation change.
 ARG DEBIAN_RELEASE=trixie
+# pgmq for the target major, the same pinned tarball the runtime images use
+# (see Dockerfile.<major>): pg_upgrade itself needs no files for an extension
+# without a shared library, but manifest mode lists what the target major
+# ships. Every published pair targets 15 or newer, the majors pgmq supports.
+FROM postgres:${TO_VERSION}-${DEBIAN_RELEASE} AS pgmq
+ARG PGMQ_VERSION=1.13.2
+ARG PGMQ_SHA256=a09f6db254a72a8b240f7071f8adf6540108cd959adf0f7ddfcfa118ee345ccc
+ADD --checksum=sha256:${PGMQ_SHA256} https://github.com/pgmq/pgmq/archive/refs/tags/v${PGMQ_VERSION}.tar.gz /pgmq.tar.gz
+COPY --chmod=755 install-pgmq.sh /usr/local/bin/install-pgmq.sh
+RUN install-pgmq.sh /pgmq.tar.gz /out
+
 FROM postgres:${TO_VERSION}-${DEBIAN_RELEASE}
 
 ARG FROM_VERSION=16
@@ -62,6 +73,7 @@ RUN echo "refresh key: ${PKG_REFRESH}" \
     && apt-mark unhold postgresql-${TO_VERSION} postgresql-client-${TO_VERSION} \
     && rm -rf /var/lib/apt/lists/*
 
+COPY --from=pgmq /out/ /usr/share/postgresql/${TO_VERSION}/extension/
 COPY --chmod=755 upgrade-job.sh /usr/local/bin/upgrade-job.sh
 
 ENTRYPOINT ["upgrade-job.sh"]

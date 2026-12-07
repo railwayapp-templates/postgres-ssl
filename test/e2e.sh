@@ -1840,6 +1840,57 @@ t_postgis_create_extension() {
   docker volume rm "$vol" >/dev/null
 }
 
+# pgmq ships as files only (no shared library, nothing preloaded): a
+# CREATE EXTENSION away on a fresh volume, for the database owner as well as
+# the superuser (its control file sets superuser = false). One message goes
+# through the whole cycle: send, read (hidden from a second read by the
+# visibility timeout), archive. Upstream supports Postgres 15 and newer, so
+# the older majors do not carry it.
+t_pgmq_create_extension() {
+  local t=t_pgmq_create_extension
+  local name=t-pgmq-${PG_VERSION}
+  local vol=${name}-vol
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -v "$vol:/var/lib/postgresql/data"
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+
+  local available
+  available=$(docker exec "$name" psql -U postgres -At -c "SELECT count(*) FROM pg_available_extensions WHERE name = 'pgmq'")
+  if [ "$PG_VERSION" -lt 15 ]; then
+    assert_eq "$available" "0" "pgmq is not offered below Postgres 15" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    ok "$t"
+    docker rm -f "$name" >/dev/null
+    docker volume rm "$vol" >/dev/null
+    return
+  fi
+  assert_eq "$available" "1" "pgmq is an available extension" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 \
+    -c "CREATE ROLE app LOGIN" \
+    -c "CREATE DATABASE appdb OWNER app" >/dev/null \
+    || { ko "$t" "could not create the non-superuser owner"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U app -d appdb -v ON_ERROR_STOP=1 \
+    -c "CREATE EXTENSION pgmq" \
+    -c "SELECT pgmq.create('jobs')" \
+    -c "SELECT pgmq.send('jobs', '{\"n\": 1}')" >/dev/null \
+    || { ko "$t" "CREATE EXTENSION pgmq / create / send failed as the database owner"; fail_dump "$t" "$name"; return; }
+
+  local first second archived left
+  first=$(docker exec "$name" psql -U app -d appdb -At -c "SELECT message->>'n' FROM pgmq.read('jobs', 30, 1)")
+  assert_eq "$first" "1" "read returns the message" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  second=$(docker exec "$name" psql -U app -d appdb -At -c "SELECT count(*) FROM pgmq.read('jobs', 30, 1)")
+  assert_eq "$second" "0" "the visibility timeout hides it from a second read" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  archived=$(docker exec "$name" psql -U app -d appdb -At -c "SELECT pgmq.archive('jobs', 1::bigint)")
+  assert_eq "$archived" "t" "archive removes it from the queue" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  left=$(docker exec "$name" psql -U app -d appdb -At -c "SELECT queue_length FROM pgmq.metrics('jobs')")
+  assert_eq "$left" "0" "the queue is empty after the archive" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_s3_unreachable_pg_stays_up() {
   local name=t-s3down-${PG_VERSION}
   local vol=${name}-vol
@@ -6805,6 +6856,7 @@ ALL_TESTS=(
   t_pgaudit_preloaded_by_image
   t_pg_cron_preloaded_by_image
   t_postgis_create_extension
+  t_pgmq_create_extension
   t_s3_unreachable_pg_stays_up
   t_queue_max_5gib_trips
   t_wrapper_drop_on_bad_creds
