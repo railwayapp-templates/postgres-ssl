@@ -13,11 +13,10 @@
 # earlier build 3.7.0+dfsg-1.pgdg13+1 loaded. The image build of an older
 # minor tag therefore tries each build, newest first, until one loads.
 #
-# PGDG's index keeps the three newest builds of a package and prunes the rest:
-# by 2026-12-10 it listed 3.7.0+dfsg-3, dfsg-2 and dfsg-1.pgdg13+2, none of
-# which loads on an older minor, and the build that does was gone. PGDG's
-# archive repository keeps every build, so it is added here for the length of
-# the pick. If it cannot be read, the pick sees the live index alone.
+# The build that loads may have left PGDG's index, so the pick needs PGDG's
+# archive (pgdg-archive-source.sh). The image build adds it before its picks;
+# run on its own (the upgrade image), this script adds it for the length of
+# the pick.
 set -eu
 
 major=$1
@@ -26,19 +25,13 @@ pkg=postgresql-$major-postgis-3
 bindir=/usr/lib/postgresql/$major/bin
 
 scratch=$(mktemp -d)
-live_list=/etc/apt/sources.list.d/pgdg.list
 archive_list=/etc/apt/sources.list.d/pgdg-archive.list
-trap 'rm -rf "$scratch" "$archive_list"' EXIT
-
-# Same key and release as the base image's own PGDG source.
-if sed -E 's#https?://apt\.postgresql\.org#https://apt-archive.postgresql.org#; s#-pgdg main.*#-pgdg-archive main#' \
-     "$live_list" > "$archive_list" 2>/dev/null \
-   && grep -q 'apt-archive\.postgresql\.org.*-pgdg-archive main$' "$archive_list"; then
-  apt-get update >/dev/null 2>&1 || echo "could not refresh the package lists with PGDG's archive; using the live index" >&2
-else
-  rm -f "$archive_list"
-  echo "no PGDG source to derive the archive from in $live_list; using the live index" >&2
+added_archive=""
+if [ ! -e "$archive_list" ]; then
+  pgdg-archive-source.sh
+  added_archive=$archive_list
 fi
+trap 'rm -rf "$scratch" $added_archive' EXIT
 chown postgres "$scratch"
 gosu postgres "$bindir/initdb" -D "$scratch/data" >/dev/null
 

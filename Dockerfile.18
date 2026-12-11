@@ -88,11 +88,16 @@ ARG PKG_REFRESH=none
 # ties an extension build to the minor it was compiled for when that minor
 # changes what extensions link against, so on an older minor tag the newest
 # package is not installable and the one before it is the right build.
+# That build may have left PGDG's index, which keeps three per package, so
+# the picks also see PGDG's archive (pgdg-archive-source.sh): added after the
+# OS upgrade, removed before the layer ends.
+COPY --chmod=755 pgdg-archive-source.sh /usr/local/bin/pgdg-archive-source.sh
 COPY --chmod=755 apt-newest-installable.sh /usr/local/bin/apt-newest-installable.sh
 COPY --chmod=755 postgis-newest-loadable.sh /usr/local/bin/postgis-newest-loadable.sh
 RUN echo "refresh key: ${PKG_REFRESH}" \
     && apt-mark hold postgresql-18 postgresql-client-18 \
     && apt-get update && apt-get upgrade -y \
+    && pgdg-archive-source.sh \
     && PGVECTOR_PKG="postgresql-18-pgvector=$(apt-newest-installable.sh postgresql-18-pgvector "${PGVECTOR_PKG_VERSION}")" \
     && PGAUDIT_PKG="postgresql-18-pgaudit=$(apt-newest-installable.sh postgresql-18-pgaudit)" \
     && PG_CRON_PKG="postgresql-18-cron=$(apt-newest-installable.sh postgresql-18-cron "${PG_CRON_PKG_VERSION}")" \
@@ -100,6 +105,7 @@ RUN echo "refresh key: ${PKG_REFRESH}" \
     && apt-get install -y openssl sudo ca-certificates jq pgbackrest tini "${PGVECTOR_PKG}" "${PGAUDIT_PKG}" "${PG_CRON_PKG}" \
     && POSTGIS_VERSION="$(postgis-newest-loadable.sh 18 "${POSTGIS_PKG_VERSION}")" \
     && echo "postgis: postgresql-18-postgis-3=${POSTGIS_VERSION}" \
+    && rm -f /etc/apt/sources.list.d/pgdg-archive.list \
     && apt-mark unhold postgresql-18 postgresql-client-18 \
     && rm -rf /var/lib/apt/lists/*
 
