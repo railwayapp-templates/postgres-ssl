@@ -20,6 +20,9 @@
 #      for this service. A client that verifies the hostname
 #      (sslmode=verify-full) can then dial the private domain or the public
 #      TCP proxy domain.
+# One exception to both: a chain from a CA this script did not create, with
+# no key to sign under it, is left alone while it works (see
+# operator_chain_works).
 #
 # Keys are ECDSA P-384 and signatures SHA-384 (NSA CNSA 1.0; RSA-2048 and
 # SHA-256 fall short of it). A CA created by an earlier version of this
@@ -184,6 +187,34 @@ generate_ca() {
   chmod 644 "$SSL_ROOT_CRT"
 }
 
+# ----- a chain this script did not issue -------------------------------------
+
+# An operator can replace root.crt, server.crt and server.key with a chain
+# from their own CA. The private key of that CA is not on the server, and
+# should not be, so this script cannot sign anything under it: all it could
+# do is replace the three files, and with them what the operator's clients
+# verify. Such a chain is left alone for as long as it works.
+#
+# Whose CA it is shows in its name: every version of this script names its
+# own CA exactly CN=root-ca. A CA with that name and no usable key is this
+# script's own, damaged, and is replaced as before.
+ca_is_ours() {
+  [ "$(openssl x509 -noout -subject -nameopt RFC2253 -in "$SSL_ROOT_CRT" 2>/dev/null)" = "subject=CN=root-ca" ]
+}
+
+operator_chain_works() {
+  [ -s "$SSL_ROOT_CRT" ] && [ -s "$SSL_SERVER_CRT" ] && [ -s "$SSL_SERVER_KEY" ] || return 1
+  openssl x509 -noout -in "$SSL_ROOT_CRT" >/dev/null 2>&1 || return 1
+  ! ca_is_ours || return 1
+  openssl x509 -checkend "$SSL_RENEW_BEFORE_SECONDS" -noout -in "$SSL_SERVER_CRT" >/dev/null 2>&1 || return 1
+  # server.crt may carry intermediate certificates after the server's own.
+  openssl verify -CAfile "$SSL_ROOT_CRT" -untrusted "$SSL_SERVER_CRT" "$SSL_SERVER_CRT" >/dev/null 2>&1 || return 1
+  local cert_pub key_pub
+  cert_pub=$(openssl x509 -noout -pubkey -in "$SSL_SERVER_CRT" 2>/dev/null) || return 1
+  key_pub=$(openssl pkey -pubout -in "$SSL_SERVER_KEY" 2>/dev/null) || return 1
+  [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
+}
+
 # ----- the server certificate ------------------------------------------------
 
 # Empty when the certificate on disk is the one this boot would issue;
@@ -284,9 +315,12 @@ sudo mkdir -p "$SSL_DIR"
 sudo chown postgres:postgres "$SSL_DIR"
 
 SSL_WROTE=0
+SSL_OPERATOR_CHAIN=0
 
 if ca_is_usable; then
   :
+elif operator_chain_works; then
+  SSL_OPERATOR_CHAIN=1
 else
   if [ -e "$SSL_ROOT_CRT" ]; then
     echo "init-ssl: the CA in $SSL_DIR is damaged or expires within 30 days; generating a NEW CA. Clients that verify the server (sslmode=verify-ca or verify-full) must replace their copy of root.crt."
@@ -297,13 +331,17 @@ else
   SSL_WROTE=1
 fi
 
-SSL_SERVER_PROBLEM=$(server_cert_problem)
-if [ -n "$SSL_SERVER_PROBLEM" ]; then
-  echo "init-ssl: issuing the server certificate ($SSL_SERVER_PROBLEM); signing it with the CA already in $SSL_DIR"
-  issue_server_cert
-  SSL_WROTE=1
+if [ "$SSL_OPERATOR_CHAIN" = 1 ]; then
+  echo "init-ssl: the certificates in $SSL_DIR come from a CA this image did not create and has no key for; keeping them as they are. The names in the server certificate are not managed here. Once it is within 30 days of its end, or stops verifying against root.crt, all three files are replaced by a CA and a certificate of this image."
 else
-  echo "init-ssl: certificates in $SSL_DIR are valid for [$SSL_WANTED_SANS]; keeping them"
+  SSL_SERVER_PROBLEM=$(server_cert_problem)
+  if [ -n "$SSL_SERVER_PROBLEM" ]; then
+    echo "init-ssl: issuing the server certificate ($SSL_SERVER_PROBLEM); signing it with the CA already in $SSL_DIR"
+    issue_server_cert
+    SSL_WROTE=1
+  else
+    echo "init-ssl: certificates in $SSL_DIR are valid for [$SSL_WANTED_SANS]; keeping them"
+  fi
 fi
 
 if [ "$SSL_WROTE" = 1 ]; then

@@ -73,6 +73,19 @@ A CA created by an older version of this image has the lifetime it was
 created with (`SSL_CERT_DAYS` at the time). It is replaced when it reaches
 its last 30 days.
 
+### Your own certificates
+
+To serve a certificate from your own CA, replace `root.crt`, `server.crt` and
+`server.key` in `/var/lib/postgresql/data/certs` (owned by `postgres`,
+`server.key` mode `600`) and restart. Leave your CA's private key off the
+server. The image did not create that CA and has no key to sign with, so it
+keeps the three files as they are; the log says so on every boot. The names
+in the certificate are then yours to manage: the table above does not apply.
+
+The image takes over again, with a new CA and certificate of its own, once
+your server certificate is within 30 days of its end or no longer verifies
+against `root.crt`. Renew before that.
+
 ### Verifying the server
 
 `sslmode=require` encrypts the connection and accepts any certificate.
