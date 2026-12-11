@@ -254,7 +254,9 @@ accepts (`apt-newest-installable.sh`, run by the image build). PGDG makes an
 extension build depend on the server minor it was compiled for when that
 minor changes what extensions link against, so a minor tag that is no longer
 its major's newest keeps the last build made for it, while the major tag and
-its newest minor follow the newest one.
+its newest minor follow the newest one. PGDG's index lists only the three
+newest builds of a package, so the image build also reads PGDG's archive
+(`pgdg-archive-source.sh`), where the build an older minor needs stays.
 
 pgaudit refuses to load any way but `shared_preload_libraries`, so the image
 preloads it next to `pg_stat_statements` on every volume: `init-ssl.sh`

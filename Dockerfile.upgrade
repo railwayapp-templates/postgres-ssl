@@ -45,6 +45,7 @@ ENV PG_UPGRADE_TO=${TO_VERSION}
 # exactly when the repo code, the upstream base, or Debian's pending-fix set
 # moved, and keeps it byte-cached (stable digest) otherwise.
 ARG PKG_REFRESH=none
+COPY --chmod=755 pgdg-archive-source.sh /usr/local/bin/pgdg-archive-source.sh
 COPY --chmod=755 postgis-newest-loadable.sh /usr/local/bin/postgis-newest-loadable.sh
 RUN echo "refresh key: ${PKG_REFRESH}" \
     && sed -ri "s/^(deb .*pgdg main).*$/\1 ${FROM_VERSION} ${TO_VERSION}/" /etc/apt/sources.list.d/pgdg.list \
