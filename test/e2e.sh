@@ -842,6 +842,57 @@ t_ssl_rsa_server_key_reissued_as_p384() {
   docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
 }
 
+# An operator's own chain: root.crt, server.crt and server.key from a CA whose
+# private key is not on the server. The image cannot sign under that CA, so it
+# leaves the chain alone while it works and takes over once it does not.
+t_ssl_operator_chain_without_ca_key_is_kept() {
+  local t="${FUNCNAME[0]}" name=t-sslownca-${PG_VERSION}; local vol=${name}-vol
+  new_volume "$vol"
+  ssl_boot "$name" "$vol" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker rm -f "$name" >/dev/null
+  # Three files copied over the image's own; its root.key is still there.
+  # A second server certificate from the same CA, 20 days from its end, waits
+  # outside the certs directory.
+  ssl_in_volume "$vol" '
+    set -e; cd '"$SSL_CERTS_DIR"'; d=$(mktemp -d)
+    openssl req -new -x509 -days 3650 -nodes -newkey rsa:2048 -keyout $d/ca.key -out root.crt -subj "/O=Corp/CN=Corp Root CA" 2>/dev/null
+    openssl req -new -nodes -newkey rsa:2048 -keyout server.key -out $d/server.csr -subj "/O=Corp/CN=db.corp.example" 2>/dev/null
+    printf "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:'"$SSL_PROXY_NAME"'\n" > $d/ext
+    openssl x509 -req -in $d/server.csr -CA root.crt -CAkey $d/ca.key -CAcreateserial -days 365 -extfile $d/ext -out server.crt 2>/dev/null
+    openssl x509 -req -in $d/server.csr -CA root.crt -CAkey $d/ca.key -CAcreateserial -days 20 -extfile $d/ext -out ../own-ca-short.crt 2>/dev/null
+    chown postgres:postgres root.crt server.crt server.key; chmod 600 server.key; rm -rf $d root.srl' \
+    || { ko "$t" "could not write the operator's certificates"; return; }
+  local ca fp sums out
+  ca=$(ssl_in_volume "$vol" "cat $SSL_CERTS_DIR/root.crt")
+  fp=$(ssl_in_volume "$vol" "openssl x509 -noout -fingerprint -sha256 -in $SSL_CERTS_DIR/root.crt | cut -d= -f2")
+  sums=$(ssl_in_volume "$vol" "cd $SSL_CERTS_DIR && sha256sum root.crt server.crt server.key")
+
+  local leftover
+  for leftover in "the image's root.key still beside it" "no root.key"; do
+    [ "$leftover" = "no root.key" ] && ssl_in_volume "$vol" "rm -f $SSL_CERTS_DIR/root.key"
+    ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+      || { ko "$t" "postgres did not start on the operator's certificates ($leftover)"; fail_dump "$t" "$name"; return; }
+    logs_have "$name" "a CA this image did not create" || { ko "$t" "the boot did not say it kept the operator's chain ($leftover)"; fail_dump "$t" "$name"; return; }
+    assert_eq "$(docker exec "$name" bash -c "cd $SSL_CERTS_DIR && sha256sum root.crt server.crt server.key")" "$sums" "the operator's three files must be untouched ($leftover)" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    out=$(ssl_verify_full "$SSL_PROXY_NAME" "$ca")
+    assert_eq "$out" "t" "verify-full with the operator's CA ($leftover)" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+    docker rm -f "$name" >/dev/null
+  done
+
+  # 20 days from its end the image takes over, as it does for its own.
+  ssl_in_volume "$vol" "cd $SSL_CERTS_DIR && cp ../own-ca-short.crt server.crt && chown postgres:postgres server.crt" \
+    || { ko "$t" "could not install the expiring certificate"; return; }
+  ssl_boot "$name" "$vol" -e "RAILWAY_PRIVATE_DOMAIN=$SSL_PRIVATE_NAME" -e "RAILWAY_TCP_PROXY_DOMAIN=$SSL_PROXY_NAME" \
+    || { ko "$t" "postgres did not start on the expiring certificate"; fail_dump "$t" "$name"; return; }
+  logs_have "$name" "generating a NEW CA" || { ko "$t" "the boot did not replace a chain 20 days from its end"; fail_dump "$t" "$name"; return; }
+  [ "$(ssl_ca_fingerprint "$name")" != "$fp" ] || { ko "$t" "the CA is still the operator's"; return; }
+  out=$(ssl_verify_full "$SSL_PROXY_NAME" "$(ssl_ca_pem "$name")")
+  assert_eq "$out" "t" "verify-full with the image's new CA" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null; docker volume rm "$vol" >/dev/null
+}
+
 t_ssl_hybrid_key_exchange() {
   local t="${FUNCNAME[0]}" name=t-sslpq-${PG_VERSION}; local vol=${name}-vol
   local hybrid=X25519MLKEM768 default="X25519MLKEM768:SecP384r1MLKEM1024/X25519:secp384r1:prime256v1" out
@@ -6840,6 +6891,7 @@ ALL_TESTS=(
   t_ssl_reinit_keeps_ca
   t_ssl_restored_database_names_public_proxy
   t_ssl_rsa_server_key_reissued_as_p384
+  t_ssl_operator_chain_without_ca_key_is_kept
   t_ssl_hybrid_key_exchange
   t_log_to_stdout_moves_server_stream
   t_runtime_lock_blocks_overlapping_boot
