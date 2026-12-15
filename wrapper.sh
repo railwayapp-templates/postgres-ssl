@@ -2074,16 +2074,18 @@ SQL
 
 # The read-only credential: a second login role that can read every table,
 # view and sequence of every database and is given no way to change them. The
-# platform hands it out next to the superuser's (READ_ONLY_DATABASE_URL), for
+# platform hands it out next to the superuser's (READONLY_DATABASE_URL), for
 # a dashboard, a report job or an agent that only has to look.
 #
 # This service's variables are the source of truth and the role follows them
 # on every start, on a fresh volume and on one that has years of data alike:
-#   READ_ONLY_PASSWORD set    the role exists, can log in, has this password
-#   READ_ONLY_PASSWORD unset  a role this image created can no longer log in
-# READ_ONLY_USER names it (railway_readonly when unset). So adding the two
-# variables to an existing database and redeploying it is all it takes, and a
-# new password is a variable change and a redeploy.
+#   READONLY_POSTGRES_PASSWORD set    the role exists, can log in, has this password
+#   READONLY_POSTGRES_PASSWORD unset  a role this image created can no longer log in
+# READONLY_POSTGRES_USER names it (railway_readonly when unset). So adding the
+# two variables to an existing database and redeploying it is all it takes,
+# and a new password is a variable change and a redeploy. The names these two
+# had first, READ_ONLY_USER and READ_ONLY_PASSWORD, are read where the new
+# one is unset, so a database set up under them keeps its role.
 #
 # What "read-only" rests on: the role is a member of pg_read_all_data and
 # holds nothing else, and its sessions start with
@@ -2116,10 +2118,10 @@ SQL
 # logged and never takes the database down with it.
 READ_ONLY_ROLE_COMMENT="Railway read-only credential"
 fork_read_only_credential() {
-  local ro_user="${READ_ONLY_USER:-railway_readonly}"
-  local ro_password="${READ_ONLY_PASSWORD:-}"
+  local ro_user="${READONLY_POSTGRES_USER:-${READ_ONLY_USER:-railway_readonly}}"
+  local ro_password="${READONLY_POSTGRES_PASSWORD:-${READ_ONLY_PASSWORD:-}}"
   if [ -n "$ro_password" ] && [ "$ro_user" = "${POSTGRES_USER:-postgres}" ]; then
-    echo "read-only: READ_ONLY_USER names the superuser ($ro_user); the read-only credential is not set up" >&2
+    echo "read-only: READONLY_POSTGRES_USER names the superuser ($ro_user); the read-only credential is not set up" >&2
     return 0
   fi
   local su_password="${POSTGRES_PASSWORD:-}"
@@ -2177,7 +2179,7 @@ SELECT :'password' <> '' AS wanted,
                      AND pg_catalog.shobj_description(oid, 'pg_authid') IS DISTINCT FROM :'marker') AS usable
 \gset
 BEGIN;
--- A role this image created under another name (READ_ONLY_USER changed), or
+-- A role this image created under another name (READONLY_POSTGRES_USER changed), or
 -- every one of them when the password is gone, stops being a way in.
 SELECT pg_catalog.format('ALTER ROLE %I NOLOGIN', rolname)
 FROM pg_catalog.pg_roles
@@ -2244,8 +2246,8 @@ SQL
           echo "read-only: the superuser's password was stored as MD5; the same password is stored as SCRAM now"
         fi
         case "$outcome" in
-          ready) echo "read-only: role \"$ro_user\" is ready (reads every database, password from READ_ONLY_PASSWORD)" ;;
-          foreign) echo "read-only: a role named \"$ro_user\" already exists and this image did not create it; it is left as it is and the read-only credential is not set up. Set READ_ONLY_USER to another name" >&2 ;;
+          ready) echo "read-only: role \"$ro_user\" is ready (reads every database, password from READONLY_POSTGRES_PASSWORD)" ;;
+          foreign) echo "read-only: a role named \"$ro_user\" already exists and this image did not create it; it is left as it is and the read-only credential is not set up. Set READONLY_POSTGRES_USER to another name" >&2 ;;
           md5) echo "read-only: a role that can log in still has an MD5 password, which a reader of the catalogs could use to log in as that role; the read-only credential is not set up. Set those passwords again (the server stores them as SCRAM) and redeploy" >&2 ;;
           unsupported) echo "read-only: the read-only credential needs PostgreSQL 14 or newer; it is not set up" >&2 ;;
           off) : ;;
