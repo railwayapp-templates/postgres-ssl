@@ -748,7 +748,10 @@ on. What to know about that:
   connection string). A SCRAM verifier cannot be used to log in. An MD5 one
   can, where `pg_hba.conf` accepts `md5`, so **while any role that can log in
   still has an MD5 password the credential is not set up**; the log says so.
-  Set those passwords again (the server stores them as SCRAM) and redeploy.
+  The superuser's own is taken care of: when its MD5 password is the
+  `POSTGRES_PASSWORD` this service was given, the same password is stored
+  again as SCRAM on the start that sets the credential up. For any other
+  role, set its password again (the server stores it as SCRAM) and redeploy.
 - It does not bypass row-level security.
 - A role named `READ_ONLY_USER` that this image did not create is left
   exactly as it is and the credential is not set up; the log says so. Pick

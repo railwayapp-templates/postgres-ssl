@@ -3587,6 +3587,61 @@ t_read_only_credential_waits_for_scram_passwords() {
   docker volume rm "$vol" >/dev/null
 }
 
+# The superuser's own MD5 password is the one case this image can settle: it
+# was given that password. The same password is stored again as SCRAM and the
+# credential is set up on that start. A superuser password this service was
+# not given is left exactly as it is.
+t_read_only_credential_stores_superuser_md5_password_as_scram() {
+  local t=t_read_only_credential_stores_superuser_md5_password_as_scram
+  local name=t-ro-su-md5-${PG_VERSION}
+  local vol=${name}-vol
+  new_volume "$vol"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -v "$vol:/var/lib/postgresql/data"
+  wait_for_pg "$name" || { ko "$t" "postgres did not start"; fail_dump "$t" "$name"; return; }
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "SET password_encryption = 'md5'" \
+    -c "ALTER ROLE postgres PASSWORD 'test'" >/dev/null 2>&1 \
+    || { ko "$t" "could not store the superuser password as MD5"; fail_dump "$t" "$name"; return; }
+  local out
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT left(rolpassword, 3) FROM pg_authid WHERE rolname = 'postgres'")
+  assert_eq "$out" "md5" "the superuser starts with an MD5 password" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  docker rm -f "$name" >/dev/null
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -e READ_ONLY_PASSWORD=ro-one -v "$vol:/var/lib/postgresql/data"
+  wait_for_pg "$name" || { ko "$t" "postgres did not start with READ_ONLY_PASSWORD"; fail_dump "$t" "$name"; return; }
+  wait_for_role_password "$name" ro-one railway_readonly \
+    || { ko "$t" "the credential was not set up on the start that stored the password again"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT left(rolpassword, 13) FROM pg_authid WHERE rolname = 'postgres'")
+  assert_eq "$out" "SCRAM-SHA-256" "the superuser password is stored as SCRAM" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  accepts_password "$name" test postgres \
+    || { ko "$t" "the superuser's password is no longer accepted"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "the same password is stored as SCRAM now" 30 \
+    || { ko "$t" "the log does not say the password was stored again"; fail_dump "$t" "$name"; return; }
+  if docker logs "$name" 2>&1 | grep -F "ro-one" >/dev/null; then
+    ko "$t" "READ_ONLY_PASSWORD reached the server log"; return
+  fi
+
+  # A password this service was not given: nothing to store again.
+  docker exec "$name" psql -U postgres -v ON_ERROR_STOP=1 -q \
+    -c "SET password_encryption = 'md5'" \
+    -c "ALTER ROLE postgres PASSWORD 'set-by-hand'" >/dev/null 2>&1 \
+    || { ko "$t" "could not store another superuser password as MD5"; fail_dump "$t" "$name"; return; }
+  docker rm -f "$name" >/dev/null
+  spawn "$name" "$vol" -e POSTGRES_PASSWORD=test -e READ_ONLY_PASSWORD=ro-one -v "$vol:/var/lib/postgresql/data"
+  wait_for_pg "$name" || { ko "$t" "postgres did not start with a superuser password set by hand"; fail_dump "$t" "$name"; return; }
+  wait_for_log_line "$name" "still has an MD5 password" 60 \
+    || { ko "$t" "the log does not say why the credential was not set up"; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT rolpassword = 'md5' || md5('set-by-hand' || rolname) FROM pg_authid WHERE rolname = 'postgres'")
+  assert_eq "$out" "t" "a superuser password set by hand is left as it is" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+  out=$(docker exec "$name" psql -U postgres -At -c "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'railway_readonly'")
+  assert_eq "$out" "f" "the read-only role cannot log in while an MD5 password exists" || { ko "$t" ""; fail_dump "$t" "$name"; return; }
+
+  ok "$t"
+  docker rm -f "$name" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 t_restored_fork_superuser_password_is_its_own() {
   # The source runs with one password and the fork is created with another:
   # the shape of a source whose password changed between the recovery target
@@ -7170,6 +7225,7 @@ ALL_TESTS=(
   t_read_only_credential_follows_the_variables
   t_read_only_credential_leaves_a_foreign_role
   t_read_only_credential_waits_for_scram_passwords
+  t_read_only_credential_stores_superuser_md5_password_as_scram
   t_staged_restore_superuser_password_is_its_own
   t_retention_expires_old_fulls
   t_watcher_archive_failure_without_wal_loss_takes_no_backup

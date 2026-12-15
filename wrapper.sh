@@ -2095,10 +2095,13 @@ SQL
 # pg_read_all_data reads the system catalogs as well, pg_authid included, so
 # the role can see every role's password verifier. A SCRAM verifier cannot be
 # used to log in; an MD5 one can, wherever pg_hba.conf still accepts md5 (a
-# volume first created on PostgreSQL 13 or older). So while any role that can
-# log in still has an MD5 password the credential is not set up, and the log
-# names the way out: set those passwords again, the server stores them as
-# SCRAM. What stays readable is what a superuser stored in the catalogs in
+# volume first created on PostgreSQL 13 or older). The superuser's own MD5
+# password is stored again as SCRAM here, when it is the POSTGRES_PASSWORD
+# this service was given: the same password, so nothing that logs in with it
+# changes. Any other role's password is known only to whoever set it, so
+# while one that can log in still has an MD5 password the credential is not
+# set up, and the log names the way out: set those passwords again, the
+# server stores them as SCRAM. What stays readable is what a superuser stored in the catalogs in
 # clear text (a foreign server's password in a user mapping, a subscription's
 # connection string) and SCRAM verifiers, which only a weak password makes
 # guessable.
@@ -2118,6 +2121,10 @@ fork_read_only_credential() {
   if [ -n "$ro_password" ] && [ "$ro_user" = "${POSTGRES_USER:-postgres}" ]; then
     echo "read-only: READ_ONLY_USER names the superuser ($ro_user); the read-only credential is not set up" >&2
     return 0
+  fi
+  local su_password="${POSTGRES_PASSWORD:-}"
+  if [ -z "$su_password" ] && [ -r "${POSTGRES_PASSWORD_FILE:-}" ]; then
+    su_password="$(cat "$POSTGRES_PASSWORD_FILE")"
   fi
 
   (
@@ -2151,10 +2158,13 @@ fork_read_only_credential() {
         sleep 1
       done
       if out=$(READ_ONLY_ROLE="$ro_user" READ_ONLY_ROLE_PASSWORD="$ro_password" READ_ONLY_ROLE_MARKER="$READ_ONLY_ROLE_COMMENT" \
+           READ_ONLY_SUPERUSER="${POSTGRES_USER:-postgres}" READ_ONLY_SUPERUSER_PASSWORD="$su_password" \
            _rx_psql -d postgres -qAt 2>&1 <<'SQL'
 \set role `printf '%s' "$READ_ONLY_ROLE"`
 \set password `printf '%s' "$READ_ONLY_ROLE_PASSWORD"`
 \set marker `printf '%s' "$READ_ONLY_ROLE_MARKER"`
+\set superuser `printf '%s' "$READ_ONLY_SUPERUSER"`
+\set superuser_password `printf '%s' "$READ_ONLY_SUPERUSER_PASSWORD"`
 SET log_statement = 'none';
 SET log_min_duration_statement = -1;
 SET log_min_error_statement = 'panic';
@@ -2164,9 +2174,7 @@ SELECT :'password' <> '' AS wanted,
        EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = :'role') AS present,
        NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
                    WHERE rolname = :'role'
-                     AND pg_catalog.shobj_description(oid, 'pg_authid') IS DISTINCT FROM :'marker') AS usable,
-       EXISTS (SELECT 1 FROM pg_catalog.pg_authid
-               WHERE rolcanlogin AND rolpassword LIKE 'md5%') AS md5_logins
+                     AND pg_catalog.shobj_description(oid, 'pg_authid') IS DISTINCT FROM :'marker') AS usable
 \gset
 BEGIN;
 -- A role this image created under another name (READ_ONLY_USER changed), or
@@ -2180,6 +2188,22 @@ WHERE rolcanlogin
 \if :wanted
   \if :supported
     \if :usable
+      -- The superuser's MD5 verifier is 'md5' || md5(password || name): when
+      -- it is the one for POSTGRES_PASSWORD, that same password is stored
+      -- again, as SCRAM.
+      SELECT :'superuser_password' <> ''
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_authid
+                         WHERE rolname = :'superuser'
+                           AND rolpassword = 'md5' || pg_catalog.md5(:'superuser_password' || rolname)) AS restore_superuser
+      \gset
+      \if :restore_superuser
+        SET LOCAL password_encryption = 'scram-sha-256';
+        ALTER ROLE :"superuser" WITH PASSWORD :'superuser_password';
+        \echo rehashed
+      \endif
+      SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_authid
+                     WHERE rolcanlogin AND rolpassword LIKE 'md5%') AS md5_logins
+      \gset
       \if :md5_logins
         -- A role this image created earlier must not keep reading them.
         SELECT pg_catalog.format('ALTER ROLE %I NOLOGIN', rolname)
@@ -2216,6 +2240,9 @@ WHERE rolcanlogin
 SQL
       ); then
         outcome=$(printf '%s\n' "$out" | tail -n 1)
+        if printf '%s\n' "$out" | grep -qx rehashed; then
+          echo "read-only: the superuser's password was stored as MD5; the same password is stored as SCRAM now"
+        fi
         case "$outcome" in
           ready) echo "read-only: role \"$ro_user\" is ready (reads every database, password from READ_ONLY_PASSWORD)" ;;
           foreign) echo "read-only: a role named \"$ro_user\" already exists and this image did not create it; it is left as it is and the read-only credential is not set up. Set READ_ONLY_USER to another name" >&2 ;;
