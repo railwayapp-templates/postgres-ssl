@@ -712,15 +712,18 @@ and any user-added include files in `conf.d/` continue to work.
 
 ### Read-only credential (opt-in)
 
-Set `READ_ONLY_PASSWORD` and the image keeps a second login role beside the
-superuser: it reads every table, view and sequence of every database and is
-given no way to change them. It is meant for whatever only has to look: a
+Set `READONLY_POSTGRES_PASSWORD` and the image keeps a second login role
+beside the superuser: it reads every table, view and sequence of every
+database and is given no way to change them. It is meant for whatever only has to look: a
 dashboard, a report job, an agent.
 
 | Variable | Meaning |
 |---|---|
-| `READ_ONLY_PASSWORD` | The role's password. Set: the role exists and can log in. Unset: a role this image created can no longer log in. |
-| `READ_ONLY_USER` | The role's name. Default `railway_readonly`. |
+| `READONLY_POSTGRES_PASSWORD` | The role's password. Set: the role exists and can log in. Unset: a role this image created can no longer log in. |
+| `READONLY_POSTGRES_USER` | The role's name. Default `railway_readonly`. |
+
+The names these two had first, `READ_ONLY_PASSWORD` and `READ_ONLY_USER`, are
+read where the new one is unset.
 
 The variables are the source of truth and the role follows them on every
 start, on a fresh volume and on one with years of data alike. Adding the
@@ -729,7 +732,7 @@ password is a variable change and a redeploy; a new name moves the credential
 to that role and the previous one can no longer log in.
 
 ```
-postgresql://railway_readonly:<READ_ONLY_PASSWORD>@<host>:5432/<database>
+postgresql://railway_readonly:<READONLY_POSTGRES_PASSWORD>@<host>:5432/<database>
 ```
 
 How it is read-only: the role is a member of `pg_read_all_data` and holds
@@ -753,13 +756,13 @@ on. What to know about that:
   again as SCRAM on the start that sets the credential up. For any other
   role, set its password again (the server stores it as SCRAM) and redeploy.
 - It does not bypass row-level security.
-- A role named `READ_ONLY_USER` that this image did not create is left
+- A role named `READONLY_POSTGRES_USER` that this image did not create is left
   exactly as it is and the credential is not set up; the log says so. Pick
-  another name with `READ_ONLY_USER`.
+  another name with `READONLY_POSTGRES_USER`.
 - PostgreSQL 13 has no `pg_read_all_data`: the credential is not set up
   there.
 - After a point-in-time restore the role gets this service's
-  `READ_ONLY_PASSWORD` once the cluster promotes, not the source's.
+  `READONLY_POSTGRES_PASSWORD` once the cluster promotes, not the source's.
 
 ### A note about ports
 
