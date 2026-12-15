@@ -2072,6 +2072,194 @@ SQL
   ) &
 }
 
+# The read-only credential: a second login role that can read every table,
+# view and sequence of every database and is given no way to change them. The
+# platform hands it out next to the superuser's (READ_ONLY_DATABASE_URL), for
+# a dashboard, a report job or an agent that only has to look.
+#
+# This service's variables are the source of truth and the role follows them
+# on every start, on a fresh volume and on one that has years of data alike:
+#   READ_ONLY_PASSWORD set    the role exists, can log in, has this password
+#   READ_ONLY_PASSWORD unset  a role this image created can no longer log in
+# READ_ONLY_USER names it (railway_readonly when unset). So adding the two
+# variables to an existing database and redeploying it is all it takes, and a
+# new password is a variable change and a redeploy.
+#
+# What "read-only" rests on: the role is a member of pg_read_all_data and
+# holds nothing else, and its sessions start with
+# default_transaction_read_only on. A session can turn that setting off, so
+# the privileges are the guard: the role can still do whatever PUBLIC can,
+# which on a cluster created before PostgreSQL 15 includes creating tables of
+# its own in schema public. It cannot write to a table it was not granted.
+#
+# pg_read_all_data reads the system catalogs as well, pg_authid included, so
+# the role can see every role's password verifier. A SCRAM verifier cannot be
+# used to log in; an MD5 one can, wherever pg_hba.conf still accepts md5 (a
+# volume first created on PostgreSQL 13 or older). The superuser's own MD5
+# password is stored again as SCRAM here, when it is the POSTGRES_PASSWORD
+# this service was given: the same password, so nothing that logs in with it
+# changes. Any other role's password is known only to whoever set it, so
+# while one that can log in still has an MD5 password the credential is not
+# set up, and the log names the way out: set those passwords again, the
+# server stores them as SCRAM. What stays readable is what a superuser stored in the catalogs in
+# clear text (a foreign server's password in a user mapping, a subscription's
+# connection string) and SCRAM verifiers, which only a weak password makes
+# guessable.
+#
+# A role of that name this image did not create (no marker comment) is left
+# exactly as it is: it is somebody's role, and changing its password or its
+# settings could lock an application out. PostgreSQL 13 has no
+# pg_read_all_data; there the credential is not set up.
+#
+# Runs once postgres is writable, so a restore gets this service's password
+# on the role as soon as it promotes rather than the source's. A failure is
+# logged and never takes the database down with it.
+READ_ONLY_ROLE_COMMENT="Railway read-only credential"
+fork_read_only_credential() {
+  local ro_user="${READ_ONLY_USER:-railway_readonly}"
+  local ro_password="${READ_ONLY_PASSWORD:-}"
+  if [ -n "$ro_password" ] && [ "$ro_user" = "${POSTGRES_USER:-postgres}" ]; then
+    echo "read-only: READ_ONLY_USER names the superuser ($ro_user); the read-only credential is not set up" >&2
+    return 0
+  fi
+  local su_password="${POSTGRES_PASSWORD:-}"
+  if [ -z "$su_password" ] && [ -r "${POSTGRES_PASSWORD_FILE:-}" ]; then
+    su_password="$(cat "$POSTGRES_PASSWORD_FILE")"
+  fi
+
+  (
+    trap '' INT TERM  # background helper — see "Process tree and the stop signal" before the foreground call
+    local deadline
+    # Same ceiling as fork_restored_superuser_password: a replay staged with
+    # hot_standby=off fails pg_isready until it promotes.
+    deadline=$(( $(date +%s) + ${READ_ONLY_WAIT_SECONDS:-86400} ))
+    until pg_isready -q -h /var/run/postgresql -p 5432 2>/dev/null; do
+      [ "$(date +%s)" -ge "$deadline" ] && exit 0
+      sleep 1
+    done
+    until [ "$(_rx_psql -d postgres -Atc 'SELECT pg_is_in_recovery()' 2>/dev/null)" = "f" ]; do
+      [ "$(date +%s)" -ge "$deadline" ] && exit 0
+      sleep 1
+    done
+
+    # The role name, the password and the marker reach psql through its
+    # environment and are quoted by psql itself (:"role" / :'password'), so
+    # this shell never interpolates them into SQL. Statement logging and
+    # pg_stat_statements' utility tracking are off for the session: the
+    # ALTER ROLE carries the password in clear text. The last line printed is
+    # the outcome.
+    # On a first start this can reach the temporary server that
+    # docker-entrypoint.sh runs for its init scripts and stops again, so each
+    # attempt waits for a server first.
+    local out="" outcome=""
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      until pg_isready -q -h /var/run/postgresql -p 5432 2>/dev/null; do
+        [ "$(date +%s)" -ge "$deadline" ] && exit 0
+        sleep 1
+      done
+      if out=$(READ_ONLY_ROLE="$ro_user" READ_ONLY_ROLE_PASSWORD="$ro_password" READ_ONLY_ROLE_MARKER="$READ_ONLY_ROLE_COMMENT" \
+           READ_ONLY_SUPERUSER="${POSTGRES_USER:-postgres}" READ_ONLY_SUPERUSER_PASSWORD="$su_password" \
+           _rx_psql -d postgres -qAt 2>&1 <<'SQL'
+\set role `printf '%s' "$READ_ONLY_ROLE"`
+\set password `printf '%s' "$READ_ONLY_ROLE_PASSWORD"`
+\set marker `printf '%s' "$READ_ONLY_ROLE_MARKER"`
+\set superuser `printf '%s' "$READ_ONLY_SUPERUSER"`
+\set superuser_password `printf '%s' "$READ_ONLY_SUPERUSER_PASSWORD"`
+SET log_statement = 'none';
+SET log_min_duration_statement = -1;
+SET log_min_error_statement = 'panic';
+SET pg_stat_statements.track_utility = off;
+SELECT :'password' <> '' AS wanted,
+       current_setting('server_version_num')::int >= 140000 AS supported,
+       EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = :'role') AS present,
+       NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+                   WHERE rolname = :'role'
+                     AND pg_catalog.shobj_description(oid, 'pg_authid') IS DISTINCT FROM :'marker') AS usable
+\gset
+BEGIN;
+-- A role this image created under another name (READ_ONLY_USER changed), or
+-- every one of them when the password is gone, stops being a way in.
+SELECT pg_catalog.format('ALTER ROLE %I NOLOGIN', rolname)
+FROM pg_catalog.pg_roles
+WHERE rolcanlogin
+  AND pg_catalog.shobj_description(oid, 'pg_authid') = :'marker'
+  AND (NOT :'wanted'::boolean OR rolname <> :'role')
+\gexec
+\if :wanted
+  \if :supported
+    \if :usable
+      -- The superuser's MD5 verifier is 'md5' || md5(password || name): when
+      -- it is the one for POSTGRES_PASSWORD, that same password is stored
+      -- again, as SCRAM.
+      SELECT :'superuser_password' <> ''
+             AND EXISTS (SELECT 1 FROM pg_catalog.pg_authid
+                         WHERE rolname = :'superuser'
+                           AND rolpassword = 'md5' || pg_catalog.md5(:'superuser_password' || rolname)) AS restore_superuser
+      \gset
+      \if :restore_superuser
+        SET LOCAL password_encryption = 'scram-sha-256';
+        ALTER ROLE :"superuser" WITH PASSWORD :'superuser_password';
+        \echo rehashed
+      \endif
+      SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_authid
+                     WHERE rolcanlogin AND rolpassword LIKE 'md5%') AS md5_logins
+      \gset
+      \if :md5_logins
+        -- A role this image created earlier must not keep reading them.
+        SELECT pg_catalog.format('ALTER ROLE %I NOLOGIN', rolname)
+        FROM pg_catalog.pg_roles
+        WHERE rolcanlogin AND rolname = :'role'
+        \gexec
+        COMMIT;
+        \echo md5
+      \else
+        \if :present
+        \else
+          CREATE ROLE :"role";
+          COMMENT ON ROLE :"role" IS :'marker';
+        \endif
+        SET LOCAL password_encryption = 'scram-sha-256';
+        ALTER ROLE :"role" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'password';
+        ALTER ROLE :"role" SET default_transaction_read_only = on;
+        GRANT pg_read_all_data TO :"role";
+        COMMIT;
+        \echo ready
+      \endif
+    \else
+      COMMIT;
+      \echo foreign
+    \endif
+  \else
+    COMMIT;
+    \echo unsupported
+  \endif
+\else
+  COMMIT;
+  \echo off
+\endif
+SQL
+      ); then
+        outcome=$(printf '%s\n' "$out" | tail -n 1)
+        if printf '%s\n' "$out" | grep -qx rehashed; then
+          echo "read-only: the superuser's password was stored as MD5; the same password is stored as SCRAM now"
+        fi
+        case "$outcome" in
+          ready) echo "read-only: role \"$ro_user\" is ready (reads every database, password from READ_ONLY_PASSWORD)" ;;
+          foreign) echo "read-only: a role named \"$ro_user\" already exists and this image did not create it; it is left as it is and the read-only credential is not set up. Set READ_ONLY_USER to another name" >&2 ;;
+          md5) echo "read-only: a role that can log in still has an MD5 password, which a reader of the catalogs could use to log in as that role; the read-only credential is not set up. Set those passwords again (the server stores them as SCRAM) and redeploy" >&2 ;;
+          unsupported) echo "read-only: the read-only credential needs PostgreSQL 14 or newer; it is not set up" >&2 ;;
+          off) : ;;
+        esac
+        exit 0
+      fi
+      sleep 2
+    done
+    # Only the error's own first line: the lines after it can quote the
+    # statement.
+    echo "read-only: could not set up the read-only credential ($(printf '%s\n' "$out" | grep -m1 -E '^(psql: error|ERROR|FATAL)' || echo 'no error reported')); the next start retries it" >&2
+  ) &
+}
+
 compute_volume_thresholds
 # Inject the computed pg_wal drop threshold into the env that postgres (and
 # its archive_command wrapper) inherits, unless the operator pinned it. The
@@ -2873,6 +3061,7 @@ fork_pgbackrest_backup_watcher
 POST_UPGRADE_ANALYZE_DONE="/tmp/.post-upgrade-analyze-done.$$"
 rm -f "$POST_UPGRADE_ANALYZE_DONE" 2>/dev/null
 fork_restored_superuser_password
+fork_read_only_credential
 fork_collation_refresh
 fork_extension_reconcile
 fork_post_upgrade_analyze

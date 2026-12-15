@@ -710,6 +710,57 @@ next start. The `include_dir = 'conf.d'` line in `postgresql.conf` is
 left in place; it's a no-op when the directory has no pgbackrest files,
 and any user-added include files in `conf.d/` continue to work.
 
+### Read-only credential (opt-in)
+
+Set `READ_ONLY_PASSWORD` and the image keeps a second login role beside the
+superuser: it reads every table, view and sequence of every database and is
+given no way to change them. It is meant for whatever only has to look: a
+dashboard, a report job, an agent.
+
+| Variable | Meaning |
+|---|---|
+| `READ_ONLY_PASSWORD` | The role's password. Set: the role exists and can log in. Unset: a role this image created can no longer log in. |
+| `READ_ONLY_USER` | The role's name. Default `railway_readonly`. |
+
+The variables are the source of truth and the role follows them on every
+start, on a fresh volume and on one with years of data alike. Adding the
+variable to an existing database and redeploying it sets the role up; a new
+password is a variable change and a redeploy; a new name moves the credential
+to that role and the previous one can no longer log in.
+
+```
+postgresql://railway_readonly:<READ_ONLY_PASSWORD>@<host>:5432/<database>
+```
+
+How it is read-only: the role is a member of `pg_read_all_data` and holds
+nothing else, and its sessions start with `default_transaction_read_only`
+on. What to know about that:
+
+- A session can turn that setting off, so the privileges are the guard. The
+  role can still do what `PUBLIC` can. On a cluster first created before
+  PostgreSQL 15, `PUBLIC` may create tables in schema `public`, so the role
+  can create (and write) tables of its own there. It cannot write to a table
+  it was not granted. `REVOKE CREATE ON SCHEMA public FROM PUBLIC` closes
+  that.
+- `pg_read_all_data` covers the system catalogs, so the role sees every
+  role's password verifier in `pg_authid`, and anything a superuser stored in
+  a catalog in clear text (a user mapping's password, a subscription's
+  connection string). A SCRAM verifier cannot be used to log in. An MD5 one
+  can, where `pg_hba.conf` accepts `md5`, so **while any role that can log in
+  still has an MD5 password the credential is not set up**; the log says so.
+  The superuser's own is taken care of: when its MD5 password is the
+  `POSTGRES_PASSWORD` this service was given, the same password is stored
+  again as SCRAM on the start that sets the credential up. For any other
+  role, set its password again (the server stores it as SCRAM) and redeploy.
+- It does not bypass row-level security.
+- A role named `READ_ONLY_USER` that this image did not create is left
+  exactly as it is and the credential is not set up; the log says so. Pick
+  another name with `READ_ONLY_USER`.
+- PostgreSQL 13 has no `pg_read_all_data`: the credential is not set up
+  there.
+- After a point-in-time restore the role gets this service's
+  `READ_ONLY_PASSWORD` once the cluster promotes, not the source's.
+
 ### A note about ports
 
 By default, this image is hardcoded to listen on port `5432` regardless of what
