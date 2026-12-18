@@ -9,7 +9,8 @@
 # Modes (UPGRADE_JOB_MODE env var; falls back to a positional arg for local/
 # e2e runs; default "upgrade"):
 #   check    — initdb a throwaway target cluster and run pg_upgrade --check.
-#              Exit 0 = upgradeable, exit 1 = blockers (printed), exit 2 =
+#              Exit 0 = upgradeable, exit 1 = blockers (printed) or
+#              pg_upgrade could not log in to a server it started, exit 2 =
 #              precondition failure, exit 3 = environment failure (the
 #              quiesce below could not start or cleanly stop the old server
 #              — its log is printed). NOT strictly read-only: a cluster that
@@ -87,9 +88,9 @@ unset PGHOST
 unset PGHOSTADDR
 unset PGPORT
 
-# PG_SUPERUSER (the cluster's INSTALL user) is resolved below, after PGDATA
-# is normalized — which env var names it depends on the template family, and
-# the discriminator is on the volume itself.
+# PG_SUPERUSER (the cluster's INSTALL user) gets a first value from the
+# variables below, after PGDATA is normalized; check and upgrade then read
+# the real one from the data directory (resolve_install_user).
 
 # The quiesce (WAL replay + clean stop) shares this timeout for both the
 # start and the stop. An interrupted crash recovery persists NO progress —
@@ -136,30 +137,34 @@ MARKER_FILE="$VOLUME_ROOT/.railway-major-upgrade.json"
 
 # The cluster's INSTALL user — pg_upgrade must connect as it, and the target
 # cluster must be initdb'd with the SAME name (pg_upgrade requires the
-# install users to match). Which env var names it depends on the template
-# family, and the two DISAGREE:
+# install users to match). It is a fact of the data directory (the role with
+# oid 10), and check and upgrade read it there once the cluster is cleanly
+# shut down — see resolve_install_user. The variables only give the value
+# used when that read is not possible, and they cannot do better than a
+# guess, because the template families DISAGREE on which one names it:
 #   postgres-ssl: the official entrypoint runs `initdb --username="$POSTGRES_USER"`,
 #     so POSTGRES_USER IS the install user (a custom-user service has no
 #     'postgres' role at all).
 #   postgres-ha: Patroni bootstraps with PATRONI_SUPERUSER_USERNAME (default
 #     postgres, postgres-patroni config.rs + yaml.rs) and POSTGRES_USER is
-#     the APP user Patroni creates afterwards — trusting POSTGRES_USER there
-#     picks a non-superuser that is not the install user, and pg_upgrade
-#     fails the install-user match.
-# The job inherits the service's variables in production, so disambiguate by
-# the volume itself: a Patroni-managed data dir always carries
-# patroni.dynamic.json. Ad-hoc runs against a custom-user volume need -e.
+#     the APP user Patroni creates afterwards.
+#   a standalone converted to HA keeps the install user it was initdb'd with;
+#     reverted to standalone it also keeps patroni.dynamic.json (the runtime
+#     leaves it on purpose) while every PATRONI_* variable is removed — the
+#     shape the variables get wrong: Patroni file, no
+#     PATRONI_SUPERUSER_USERNAME, install user not 'postgres'.
+# The guess goes by the volume: a Patroni-managed data dir carries
+# patroni.dynamic.json.
 #
 # Checked for SHAPE, not just presence: a bare filename match would also fire
 # on a stray/empty file of the same name (a manual copy, a leftover from
-# mixing template types) that has nothing to do with Patroni, silently
-# picking PATRONI_SUPERUSER_USERNAME over the volume's real install user.
-# Patroni always writes a top-level `.postgresql` key into this file, so
-# require that too — cheap, and the failure mode either way is a safe
-# pg_upgrade install-user-mismatch refusal, never a wrong upgrade.
+# mixing template types) that has nothing to do with Patroni. Patroni always
+# writes a top-level `.postgresql` key into this file, so require that too —
+# cheap, and the failure mode of a wrong name, guessed or read, is a safe
+# pg_upgrade install-user refusal, never a wrong upgrade.
 if [ -f "$PGDATA/patroni.dynamic.json" ] && jq -e '.postgresql' "$PGDATA/patroni.dynamic.json" >/dev/null 2>&1; then
   PG_SUPERUSER="${PATRONI_SUPERUSER_USERNAME:-postgres}"
-  echo "upgrade-job: patroni cluster detected (patroni.dynamic.json) — using install user '$PG_SUPERUSER' (POSTGRES_USER is the app user on postgres-ha)"
+  echo "upgrade-job: patroni cluster detected (patroni.dynamic.json) — the variables name install user '$PG_SUPERUSER' (POSTGRES_USER is the app user on postgres-ha)"
 else
   if [ -f "$PGDATA/patroni.dynamic.json" ]; then
     echo "upgrade-job: found patroni.dynamic.json but it doesn't look like a Patroni state file (no .postgresql key) — ignoring it"
@@ -544,6 +549,71 @@ check_from_major() {
   fi
 }
 
+# Read the install user from the data directory: the role with oid 10, which
+# initdb creates (a rename changes its name, never its oid). Asked of the OLD
+# binaries in single-user mode — no login is involved, so it needs no name
+# to start from, which is the whole point: every variable that could name
+# the user is a guess (see PG_SUPERUSER above).
+#
+# Only on a cluster in state "shut down", which is what ensure_clean_shutdown
+# leaves. The backend writes a shutdown checkpoint when it exits — the same
+# write pg_upgrade's own start and stop of the old server makes a moment
+# later — but on "shut down in recovery" it would also end the recovery, and
+# pg_upgrade would then accept a cluster it refuses today. That state keeps
+# the variables' name and pg_upgrade's refusal.
+#
+# shared_preload_libraries is emptied for this one backend: reading
+# pg_authid needs none of them, and a library the old server cannot load
+# should fail in pg_upgrade, with its message, not here.
+#
+# The name is DB-superuser-controlled bytes that go on to log lines, so one
+# with a control character (a newline could open a line with the result
+# sentinel) is not taken; the output is matched one line at a time, so such
+# a name does not match at all. Whenever the read gives nothing usable the
+# variables' name stays, and a wrong name still ends in pg_upgrade's
+# install-user refusal.
+resolve_install_user() {
+  local state out name
+  state="$(cluster_state)"
+  if [ "$state" != "shut down" ]; then
+    log "install user not read from the data directory (cluster state: '$state') — using '$PG_SUPERUSER' from the variables"
+    return 0
+  fi
+  local backend_log="/tmp/pg-install-user.log"
+  out=$(as_postgres "$OLD_BINDIR/postgres" --single -D "$PGDATA" -c shared_preload_libraries= template1 \
+    <<< "SELECT rolname FROM pg_authid WHERE oid = 10" 2>"$backend_log")
+  name=$(printf '%s\n' "$out" | sed -n 's/^\t 1: rolname = "\(.*\)"\t(typeid = 19, .*$/\1/p')
+  case "$name" in
+    '' | *[[:cntrl:]]*)
+      print_quiesce_log "$backend_log"
+      log "could not read the install user from the data directory (server log above) — using '$PG_SUPERUSER' from the variables"
+      return 0
+      ;;
+  esac
+  if [ "$name" = "$PG_SUPERUSER" ]; then
+    log "install user is '$name' (read from the data directory)"
+  else
+    log "install user is '$name' (read from the data directory; the variables named '$PG_SUPERUSER')"
+  fi
+  PG_SUPERUSER="$name"
+}
+
+# pg_upgrade --check exits non-zero both when it finds a blocker in the data
+# and when it cannot log in to one of the two servers it started. The second
+# is not a blocker and must not be reported as one: the reader would go
+# looking in their schema for something that is not there. pg_upgrade prints
+# the libpq error and then "could not connect to source|target postmaster".
+check_failure_error() {
+  local out="$1" side reason
+  side=$(printf '%s\n' "$out" | sed -n 's/^could not connect to \(source\|target\) postmaster.*$/\1/p' | head -1)
+  if [ -z "$side" ]; then
+    echo "pg_upgrade --check found blockers"
+    return 0
+  fi
+  reason=$(printf '%s\n' "$out" | grep -a -E '(FATAL|ERROR):' | head -1 | sed -E 's/^.*(FATAL|ERROR): +//' | cut -c1-300)
+  echo "pg_upgrade could not connect to the $side server as the install user '$PG_SUPERUSER'${reason:+ ($reason)}; the data was not checked"
+}
+
 # ----- initdb of the target cluster ------------------------------------------
 
 # Match the old cluster's page-checksum setting; pg_upgrade requires parity.
@@ -864,6 +934,7 @@ mode_check() {
   # normal boot would do); see the header for why check is only strictly
   # read-only on a cleanly-shut-down volume.
   ensure_clean_shutdown
+  resolve_install_user
 
   local tmp_new="/tmp/pg-upgrade-check-target"
   init_new_cluster "$tmp_new"
@@ -879,8 +950,8 @@ mode_check() {
     log_upgrade_output "$out"
     print_check_details "$tmp_new"
     rm -rf "$tmp_new"
-    result "$(jq -nc --arg from "$FROM_MAJOR" --arg to "$TO_MAJOR" \
-      '{ok: false, mode: "check", from: $from, to: $to, error: "pg_upgrade --check found blockers"}')"
+    result "$(jq -nc --arg from "$FROM_MAJOR" --arg to "$TO_MAJOR" --arg error "$(check_failure_error "$out")" \
+      '{ok: false, mode: "check", from: $from, to: $to, error: $error}')"
     exit 1
   fi
 }
@@ -1223,6 +1294,7 @@ mode_upgrade() {
   refuse_recovery_shapes
   check_free_space
   ensure_clean_shutdown
+  resolve_install_user
   init_new_cluster "$NEW_DATA_DIR"
 
   local out
@@ -1230,8 +1302,8 @@ mode_upgrade() {
     log_upgrade_output "$out"
     print_check_details "$NEW_DATA_DIR"
     rm -rf "$NEW_DATA_DIR"
-    result "$(jq -nc --arg from "$FROM_MAJOR" --arg to "$TO_MAJOR" \
-      '{ok: false, mode: "upgrade", from: $from, to: $to, error: "pg_upgrade --check found blockers"}')"
+    result "$(jq -nc --arg from "$FROM_MAJOR" --arg to "$TO_MAJOR" --arg error "$(check_failure_error "$out")" \
+      '{ok: false, mode: "upgrade", from: $from, to: $to, error: $error}')"
     exit 1
   fi
   log_upgrade_output "$out"

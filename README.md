@@ -805,15 +805,20 @@ unrecognized positional arg refuses rather than silently defaulting to
 
 The job connects as the cluster's actual install user, and initdb's the
 target cluster with the same name — pg_upgrade requires both clusters'
-install users to match. Which env var names that user depends on the
-template family, and the two disagree: on postgres-ssl the official
-entrypoint initdb's with `--username="$POSTGRES_USER"` (a custom-user
-service has no `postgres` role at all), while on postgres-ha
+install users to match. It reads that user from the data directory: the
+role with oid 10, asked of the old binaries in single-user mode once the
+cluster is cleanly shut down. No env var names it reliably: on postgres-ssl
+the official entrypoint initdb's with `--username="$POSTGRES_USER"` (a
+custom-user service has no `postgres` role at all), on postgres-ha
 `POSTGRES_USER` is the **app** user Patroni creates and the install user is
-`PATRONI_SUPERUSER_USERNAME` (default `postgres`). The job disambiguates by
-the volume itself — a Patroni-managed data dir always carries
-`patroni.dynamic.json` — so the same inherited service env resolves
-correctly on both. The target initdb also replays the service's
+`PATRONI_SUPERUSER_USERNAME` (default `postgres`), and a standalone that
+was converted to HA and reverted keeps its original install user and
+Patroni's `patroni.dynamic.json` with no `PATRONI_*` variable left. The
+variables are only the fallback when the read gives nothing (Patroni file
+present: `PATRONI_SUPERUSER_USERNAME`, else `POSTGRES_USER`), and a wrong
+name ends in pg_upgrade's own refusal. When pg_upgrade cannot log in to a
+server it started, the result says so instead of reporting a blocker (still
+exit 1). The target initdb also replays the service's
 `POSTGRES_INITDB_ARGS` (evaled, exactly as the official entrypoint does at
 init time), because pg_upgrade refuses any locale/encoding mismatch and a
 cluster initialized with `--locale=C` could otherwise never pair with an
