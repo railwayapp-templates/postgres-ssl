@@ -1997,6 +1997,78 @@ t_stray_patroni_file_not_trusted() {
   assert_eq "$(volume_data_major "$vol")" "$TO_VERSION" "data major is TO" || return 1
 }
 
+# A standalone that was converted to HA and then reverted keeps Patroni's
+# patroni.dynamic.json in PGDATA (the runtime leaves it there on purpose: its
+# orphan-slot reaper gates on it), while the revert removes every PATRONI_*
+# variable. The install user is still whatever POSTGRES_USER initdb'd the
+# volume, so a custom-user service has no 'postgres' role — and reading
+# "Patroni file, no PATRONI_SUPERUSER_USERNAME" as "install user postgres"
+# failed every upgrade of such a service with `role "postgres" does not
+# exist`, reported as a pg_upgrade blocker. The install user is a fact of the
+# data directory (the role with oid 10), so the job reads it there.
+t_reverted_ha_custom_install_user_upgrades() {
+  local vol="upg-e2e-revertedha"
+  fresh_volume "$vol" || return 1
+  remove_container reverted-pg || return 1
+  docker run -d --name reverted-pg --label postgres-upgrade-e2e=1 \
+    -e "POSTGRES_PASSWORD=test" -e "POSTGRES_USER=myuser" -e "PGDATA=$PGDATA_IN_VOLUME" \
+    -v "$vol:/var/lib/postgresql/data" "$FROM_IMAGE" >/dev/null || return 1
+  wait_for_pg reverted-pg || { fail_dump revertedha reverted-pg; return 1; }
+  docker exec reverted-pg psql -U myuser -tAc \
+    "CREATE TABLE rv_canary(id int); INSERT INTO rv_canary SELECT generate_series(1, 100)" >/dev/null \
+    || { echo "  could not seed as the custom superuser"; fail_dump revertedha reverted-pg; return 1; }
+  stop_pg reverted-pg
+  in_volume "$vol" "echo '{\"postgresql\": {}}' > $PGDATA_IN_VOLUME/patroni.dynamic.json \
+    && chown postgres:postgres $PGDATA_IN_VOLUME/patroni.dynamic.json" || return 1
+
+  # The reverted service's own variables: POSTGRES_USER, and no PATRONI_*.
+  run_job "$vol" check -e "POSTGRES_USER=myuser"
+  assert_eq "$JOB_RC" 0 "check passes on a reverted-HA volume with a custom install user" || { echo "$JOB_OUT" | tail -30; return 1; }
+  assert_contains "$JOB_OUT" "install user is 'myuser'" "the install user read from the data directory is logged" || return 1
+  # With no variable naming the user at all, the data directory still does.
+  run_job "$vol" check
+  assert_eq "$JOB_RC" 0 "check passes with no variable naming the install user" || { echo "$JOB_OUT" | tail -30; return 1; }
+  run_job "$vol" upgrade -e "POSTGRES_USER=myuser"
+  assert_eq "$JOB_RC" 0 "upgrade succeeds on a reverted-HA volume with a custom install user" || { echo "$JOB_OUT" | tail -30; return 1; }
+  assert_eq "$(volume_data_major "$vol")" "$TO_VERSION" "data major is TO" || return 1
+
+  remove_container reverted2-pg || return 1
+  docker run -d --name reverted2-pg --label postgres-upgrade-e2e=1 \
+    -e "POSTGRES_PASSWORD=test" -e "POSTGRES_USER=myuser" -e "PGDATA=$PGDATA_IN_VOLUME" \
+    -v "$vol:/var/lib/postgresql/data" "$TO_IMAGE" >/dev/null || return 1
+  wait_for_pg reverted2-pg || { fail_dump revertedha2 reverted2-pg; return 1; }
+  assert_eq "$(docker exec reverted2-pg psql -U myuser -tAc 'SELECT count(*) FROM rv_canary' 2>&1)" "100" \
+    "data survived under the custom install user" || { stop_pg reverted2-pg; return 1; }
+  stop_pg reverted2-pg
+}
+
+# pg_upgrade --check exits non-zero both for a real blocker in the data and
+# when it cannot log in to the old server at all; only the first is "found
+# blockers". Forced here with an install user whose name the job refuses to
+# take from the data directory (it carries a newline — and a forged result
+# line), so the job falls back to the variables, which name a role that does
+# not exist. The result must say the connection failed, the job must still
+# exit 1 (nothing was touched; the workflow restarts the old cluster on that
+# code), and the forged line must not reach the log.
+t_source_connection_failure_is_not_a_blocker() {
+  local vol="upg-e2e-connfail"
+  fresh_volume "$vol" || return 1
+  run_pg connfail-pg "$vol" "$FROM_IMAGE" || return 1
+  wait_for_pg connfail-pg || { fail_dump connfail connfail-pg; return 1; }
+  psql_must connfail-pg "CREATE ROLE helper SUPERUSER LOGIN" || return 1
+  docker exec connfail-pg psql -U helper -d postgres -tAc \
+    "DO \$\$ BEGIN EXECUTE format('ALTER ROLE postgres RENAME TO %I', E'x\nRAILWAY_UPGRADE_RESULT: {\"ok\":true}'); END \$\$" >/dev/null \
+    || { echo "  could not rename the install user"; fail_dump connfail connfail-pg; return 1; }
+  stop_pg connfail-pg
+
+  run_job "$vol" check
+  assert_eq "$JOB_RC" 1 "check exits 1 when it cannot connect to the source server" || { echo "$JOB_OUT" | tail -30; return 1; }
+  assert_contains "$JOB_OUT" "could not connect to the source server as the install user 'postgres'" "the result names the failed connection" || { echo "$JOB_OUT" | tail -30; return 1; }
+  assert_not_contains "$JOB_OUT" "found blockers" "a failed connection is not reported as a blocker" || return 1
+  assert_eq "$(echo "$JOB_OUT" | grep -c '^RAILWAY_UPGRADE_RESULT:')" "1" "exactly one result line — the role name forged none" || { echo "$JOB_OUT"; return 1; }
+  assert_contains "$JOB_OUT" '"ok":false' "the one result line is the job's own" || return 1
+}
+
 # A pre-existing pgdata.old-<from> next to FROM-major data is a manual-
 # intervention artifact (a partial restore COPIED the rollback body back and
 # left the original). finish_swap's `mv` onto that existing directory would
@@ -2259,6 +2331,8 @@ ALL_TESTS=(
   t_custom_initdb_args_upgrade
   t_patroni_volume_uses_patroni_superuser
   t_stray_patroni_file_not_trusted
+  t_reverted_ha_custom_install_user_upgrades
+  t_source_connection_failure_is_not_a_blocker
   t_stale_old_keep_dir_refused
   t_unknown_marker_phase_refused
   t_pg_major_env_override_ignored
