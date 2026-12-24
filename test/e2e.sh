@@ -7204,6 +7204,89 @@ t_log_to_stdout_moves_server_stream() {
   docker volume rm "$vol" >/dev/null
 }
 
+t_log_to_stdout_json_keeps_severity() {
+  # LOG_TO_STDOUT=json: the server log reaches stdout as JSON, each line with
+  # its own level. Pinned here: an error stays an error, a routine line does
+  # not become one, archive_command's stderr is not lost in the spool, the
+  # last lines before a stop are printed, and removing the variable restores
+  # the default on the same volume.
+  local name=t-logjson-${PG_VERSION}
+  local vol=${name}-vol
+  local fn=${FUNCNAME[0]}
+  local marker='listening on IPv4 address' out rc
+  # Asserts on wrapper.sh behavior — never trust a pre-existing tag.
+  if ! rebuild_image; then
+    ko "$fn" "could not rebuild $IMAGE"
+    return
+  fi
+  new_volume "$vol"
+  docker rm -f "$name" "${name}-b" >/dev/null 2>&1 || true
+
+  # An archive_command that only prints, in place of a bucket: what matters
+  # is where its stderr goes.
+  docker run -d --name "$name" --label postgres-ssl-e2e=1 --network "$NET" \
+    -e POSTGRES_PASSWORD=test \
+    -e LOG_TO_STDOUT=json \
+    -v "$vol:/var/lib/postgresql/data" \
+    "$IMAGE" postgres -p 5432 -c 'listen_addresses=*' -c archive_mode=on \
+    -c "archive_command=echo 'archive-stderr-marker %f' >&2" >/dev/null
+  wait_for_pg "$name" || { ko "$fn" "postgres did not start with LOG_TO_STDOUT=json"; fail_dump "$fn" "$name"; return; }
+  if [ "$PG_VERSION" -lt 15 ]; then
+    # No jsonlog before 15: the value is announced as ignored, nothing moves.
+    wait_for_log_line_on_stream "$name" "$marker" stderr 30 \
+      || { ko "$fn" "server log left stderr on PostgreSQL $PG_VERSION"; fail_dump "$fn" "$name"; return; }
+    ok "$fn"
+    docker rm -f "$name" >/dev/null
+    docker volume rm "$vol" >/dev/null
+    return
+  fi
+  docker exec -u postgres "$name" psql -qAt -c 'SELECT 1/0' >/dev/null 2>&1
+  docker exec -u postgres "$name" psql -qAt -c 'SELECT pg_switch_wal()' >/dev/null 2>&1
+  wait_for_log_line_on_stream "$name" "$marker" stdout 30 \
+    || { ko "$fn" "server log did not reach stdout"; fail_dump "$fn" "$name"; return; }
+  wait_for_log_line_on_stream "$name" "archive-stderr-marker" stdout 30 \
+    || { ko "$fn" "archive_command stderr never left the spool"; fail_dump "$fn" "$name"; return; }
+  if grep -qF -- "$marker" <<<"$(logs_on_stream "$name" stderr)"; then
+    ko "$fn" "server log still reached stderr"
+    fail_dump "$fn" "$name"
+    return
+  fi
+
+  docker stop -t 30 "$name" >/dev/null
+  rc=$(docker inspect -f '{{.State.ExitCode}}' "$name")
+  [ "$rc" = "0" ] || { ko "$fn" "requested stop exited $rc"; fail_dump "$fn" "$name"; return; }
+
+  # <level> <text>: the line holding <text> carries <level>.
+  out=$(logs_on_stream "$name" stdout | jq -rR 'fromjson? | objects | "\(.level) \(.message)"')
+  local want
+  for want in \
+    "info .*${marker}" \
+    "error division by zero" \
+    "error archive-stderr-marker" \
+    "info database system is shut down"; do
+    if ! grep -q -- "^${want}" <<<"$out"; then
+      ko "$fn" "no line matches '${want}'"
+      fail_dump "$fn" "$name"
+      return
+    fi
+  done
+
+  # Same volume, variable removed: nothing was written to the volume.
+  docker rm -f "$name" >/dev/null
+  docker run -d --name "${name}-b" --label postgres-ssl-e2e=1 --network "$NET" \
+    -e POSTGRES_PASSWORD=test \
+    -v "$vol:/var/lib/postgresql/data" \
+    "$IMAGE" >/dev/null
+  wait_for_pg "${name}-b" || { ko "$fn" "postgres did not start after LOG_TO_STDOUT was removed"; fail_dump "$fn" "${name}-b"; return; }
+  wait_for_log_line_on_stream "${name}-b" "$marker" stderr 30 \
+    || { ko "$fn" "server log did not go back to stderr"; fail_dump "$fn" "${name}-b"; return; }
+
+  ok "$fn"
+  note "server log as JSON on stdout, one level per line, archive_command stderr included"
+  docker rm -f "${name}-b" >/dev/null
+  docker volume rm "$vol" >/dev/null
+}
+
 # ----- runner ----------------------------------------------------------------
 
 ALL_TESTS=(
@@ -7219,6 +7302,7 @@ ALL_TESTS=(
   t_ssl_operator_chain_without_ca_key_is_kept
   t_ssl_hybrid_key_exchange
   t_log_to_stdout_moves_server_stream
+  t_log_to_stdout_json_keeps_severity
   t_runtime_lock_blocks_overlapping_boot
   t_unasked_clean_exit_is_nonzero
   t_requested_stop_still_exits_zero
