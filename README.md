@@ -194,8 +194,28 @@ project — with lines that are not errors.
 Set `LOG_TO_STDOUT=true` (or `1`) to send the Postgres server log to stdout
 instead. Real server errors move with it, since Postgres emits all of its
 levels on the one stream, so this trades per-line severity for a log view
-where an error is an error. Unset — or any other value — keeps the upstream
-behavior.
+where an error is an error.
+
+Set `LOG_TO_STDOUT=json` to keep both (PostgreSQL 15 and newer). Postgres
+writes its log as JSON, and each line reaches stdout with a `level` field:
+
+| Postgres severity             | `level` |
+| ----------------------------- | ------- |
+| `DEBUG1` to `DEBUG5`          | `debug` |
+| `LOG`, `INFO`, `NOTICE`       | `info`  |
+| `WARNING`                     | `warn`  |
+| `ERROR`, `FATAL`, `PANIC`     | `error` |
+
+The other fields Postgres writes (`user`, `dbname`, `state_code`,
+`statement`, ...) become attributes you can filter on. pgBackRest lines get
+their level the same way; anything else `archive_command` prints stays an
+error. This mode sets `log_destination`, `logging_collector`, `log_directory`,
+`log_filename` and the `log_rotation_*` settings on the command line, so it
+takes precedence over `ALTER SYSTEM` for those. The few lines Postgres prints
+before its log collector starts are still plain text on stderr. On PostgreSQL
+13 and 14 the value has no effect.
+
+Unset — or any other value — keeps the upstream behavior.
 
 The image's own diagnostics are unaffected either way: certificate and
 pgBackRest warnings and every boot refusal from `wrapper.sh` go to stderr,

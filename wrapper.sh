@@ -3139,7 +3139,8 @@ trap 'STOP_REQUESTED=1' TERM INT
 # that reports each checkpoint, connection and authentication on stderr
 # therefore fills a severity-filtered log view with lines that are not
 # errors, which is what this switch exists to fix (issue #10). It trades
-# per-line severity for a quiet error view; unset keeps upstream behavior.
+# per-line severity for a quiet error view (LOG_TO_STDOUT=json, below, does
+# not); unset keeps upstream behavior.
 #
 # Neither this repo nor the platform ever sets the variable — the caller
 # sets it as a service variable, so "no references here" is the contract
@@ -3156,10 +3157,54 @@ case "${LOG_TO_STDOUT:-}" in
     echo "wrapper: LOG_TO_STDOUT=${LOG_TO_STDOUT} — sending the Postgres server log to stdout"
     exec 2>&1
     ;;
+  # LOG_TO_STDOUT=json keeps per-line severity: Postgres writes its log as
+  # JSON (log_destination=jsonlog) and postgres-log-relay.sh prints it on
+  # stdout with a `level` field. The settings are command-line options, so
+  # nothing is written to the volume and removing the variable undoes it.
+  #
+  # jsonlog needs the logging collector, which also captures the stderr of
+  # archive_command. The relay follows that file too; without it, every
+  # pgBackRest line and every "dropping WAL" warning would stay in the spool.
+  #
+  # The spool is in the container's /tmp, never on the volume. The relay
+  # removes a file once it is printed and a newer one exists. The name holds
+  # seconds so that a size rotation always opens a new file.
+  #
+  # setsid for the same reason as the backup watcher: the stop signal must not
+  # reach the relay, which still has Postgres's last lines to print.
+  [Jj][Ss][Oo][Nn])
+    if [ "${IMAGE_MAJOR:-0}" -lt 15 ]; then
+      echo "wrapper: LOG_TO_STDOUT=json needs PostgreSQL 15 or newer (this image is ${IMAGE_MAJOR:-unknown}); the server log stays on stderr"
+    else
+      echo "wrapper: LOG_TO_STDOUT=json — sending the Postgres server log to stdout as JSON"
+      LOG_SPOOL=/tmp/postgres-log
+      rm -rf "$LOG_SPOOL"
+      install -d -m 0700 -o postgres -g postgres "$LOG_SPOOL"
+      setsid /usr/local/bin/postgres-log-relay.sh "$LOG_SPOOL" &
+      LOG_RELAY_PID=$!
+      set -- "$@" \
+        -c logging_collector=on \
+        -c log_destination=jsonlog \
+        -c "log_directory=${LOG_SPOOL}" \
+        -c log_filename=postgresql-%Y%m%d-%H%M%S.log \
+        -c log_rotation_age=60 \
+        -c log_rotation_size=10240
+    fi
+    ;;
 esac
 
 ENTRYPOINT_EXIT=0
 /usr/local/bin/docker-entrypoint.sh "$@" || ENTRYPOINT_EXIT=$?
+
+# Let the relay print what Postgres wrote on its way down. Bounded: a relay
+# that is stuck must not hold up the stop.
+if [ -n "${LOG_RELAY_PID:-}" ]; then
+  touch "$LOG_SPOOL/.stop"
+  for _ in $(seq 1 50); do
+    kill -0 "$LOG_RELAY_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+fi
 
 if [ "$ENTRYPOINT_EXIT" -ne 0 ]; then
   # Failure exit codes already make the restart policy act; pass through.

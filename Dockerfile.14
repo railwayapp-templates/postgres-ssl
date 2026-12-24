@@ -106,6 +106,7 @@ COPY --chmod=755 pgbackrest-init.sh /docker-entrypoint-initdb.d/99-pgbackrest-in
 COPY --chmod=755 pgbackrest-env-wrapper.sh /usr/local/bin/pgbackrest
 COPY --chmod=755 pgbackrest-archive-push-wrapper.sh /usr/local/bin/pgbackrest-archive-push-wrapper.sh
 COPY --chmod=755 pgbackrest-backup-watcher.sh /usr/local/bin/pgbackrest-backup-watcher.sh
+COPY --chmod=755 postgres-log-relay.sh /usr/local/bin/postgres-log-relay.sh
 COPY --chmod=755 wrapper.sh /usr/local/bin/wrapper.sh
 
 # tini is PID 1. The runtime stops a container by signaling PID 1 only; a
